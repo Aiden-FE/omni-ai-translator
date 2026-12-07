@@ -7,7 +7,10 @@ const provider = (id: string): ProviderConfig => ({ id, name: id, type: 'llm', b
 function installStorage(saved: ProviderConfig[] = []) {
   const stored: Record<string, unknown> = { 'llm_translator:providers': saved };
   const set = vi.fn(async (update: object) => { Object.assign(stored, structuredClone(update)); });
-  vi.stubGlobal('browser', { storage: { local: { set, get: async (key: string) => ({ [key]: structuredClone(stored[key]) }) } } });
+  vi.stubGlobal('browser', {
+    i18n: { getUILanguage: () => 'zh-CN' },
+    storage: { local: { set, get: async (key: string) => ({ [key]: structuredClone(stored[key]) }) } },
+  });
   return set;
 }
 
