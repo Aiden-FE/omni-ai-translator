@@ -6,7 +6,7 @@
 
 import { Controller, Get, Res } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
-import { SkipThrottle } from '@nestjs/throttler';
+import { seconds, SkipThrottle, Throttle } from '@nestjs/throttler';
 import { CacheService } from '../cache/cache.service.js';
 import type { HealthResponse } from '../contracts.js';
 
@@ -25,7 +25,8 @@ export class HealthController {
   constructor(private readonly cache: CacheService) {}
 
   @Get()
-  @SkipThrottle()
+  @SkipThrottle({ commit: true })
+  @Throttle({ lookup: { limit: 60, ttl: seconds(60) } })
   async health(@Res({ passthrough: true }) reply: FastifyReply): Promise<HealthResponse> {
     const redisOk = await this.cache.ping();
     reply.status(redisOk ? 200 : 503);

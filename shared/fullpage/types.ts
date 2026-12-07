@@ -17,7 +17,7 @@ export interface SegmentTextPart {
 
 /** 分段记录 — 一段可翻译文本及其状态 */
 export interface SegmentRecord {
-  /** 唯一标识（基于 DOM 路径 + 文本哈希） */
+  /** 本次收集的唯一传输标识 */
   id: string;
   /** 所属元素 */
   el: HTMLElement;
@@ -67,10 +67,12 @@ export interface SegmenterOptions {
 export interface TranslatePoolOptions {
   /** 目标语言 */
   targetLang: string;
+  sessionId?: string;
   /** 最大并发数，默认 3 */
   concurrency?: number;
   /** 会话级缓存 Map，key = `${targetLang}\u0000${originalText}` */
   cache: Map<string, string>;
+  requestGate?: BatchRequestGate;
   /** 每个分段 settle 时的回调 */
   onSettled: (seg: SegmentRecord) => void;
   /** 中止信号，isActive 返回 false 时停止派发新段 */
@@ -97,6 +99,7 @@ export interface BatchRequestGate {
 export interface BatchPoolOptions {
   /** 目标语言 */
   targetLang: string;
+  sessionId?: string;
   /** 固定最多三个并行 batch Port */
   concurrency?: 3;
   /** 结构化语义译文缓存 */

@@ -10,7 +10,7 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   fullyParallel: false,
-  // 三通道顺序跑 (firefox / edge / chromium),避免持久化上下文竞争
+  // Each test uses an isolated profile. Firefox uses the native geckodriver smoke test.
   workers: 1,
   retries: 0,
   use: {
@@ -26,15 +26,8 @@ export default defineConfig({
       },
     },
     {
-      // Firefox 通道冒烟(Q26=C): 仅验证 MV2 manifest 转换 + 扩展加载。
-      // 实际跑需在 CI 装 firefox: pnpm exec playwright install firefox
-      name: 'firefox',
-      use: { browserName: 'firefox' },
-    },
-    {
-      // Edge 通道: 与 chromium 共二进制。CI 跑需装 msedge 通道:
-      // pnpm exec playwright install msedge
       name: 'edge',
+      testMatch: '**/cross-browser-smoke.spec.ts',
       use: { channel: 'msedge' },
     },
   ],

@@ -106,6 +106,7 @@ async function callScalar(
   const resp = await fetch(url, {
     method: 'POST',
     headers: adapter.buildHeaders(config),
+    ...(config.apiKey ? { redirect: 'error' as const } : {}),
     signal,
     body: JSON.stringify(adapter.buildScalarBody(config, prompt, req.text)),
   });
@@ -119,7 +120,9 @@ async function callScalar(
   }
   const data: unknown = await resp.json();
   const text = sanitizeReasoningArtifacts(adapter.parseScalarResponse(data));
-  return { translatedText: text };
+  return text.trim()
+    ? { translatedText: text }
+    : { translatedText: '', error: '未返回有效译文，请检查接口协议和模型', errorType: 'unreachable' };
 }
 
 /**
@@ -140,6 +143,7 @@ async function callStream(
   const resp = await fetch(url, {
     method: 'POST',
     headers: adapter.buildHeaders(config),
+    ...(config.apiKey ? { redirect: 'error' as const } : {}),
     signal,
     body: JSON.stringify(adapter.buildStreamBody(config, prompt, streamOpts)),
   });
@@ -172,7 +176,11 @@ async function callStream(
       errorType,
     };
   }
-  return { translatedText: filter.finish() };
+  const translatedText = filter.finish();
+  if (!translatedText.trim()) {
+    return { translatedText: '', error: '未返回有效译文，请检查接口协议和模型', errorType: 'unreachable' };
+  }
+  return { translatedText };
 }
 
 /**
@@ -222,6 +230,7 @@ export function createLLMProvider(config: ProviderConfig): TranslationProvider {
     async translateBatchStream(
       req: BatchTranslateRequest,
       onChunk: (chunk: import('@/shared/types').BatchTranslatedChunk) => void,
+      externalSignal?: AbortSignal,
     ): Promise<BatchTranslateResult> {
       const parser = createBatchObjectStream(req.chunks, onChunk);
       const protocol = normalizeLlmProtocol(config.responseStyle);
@@ -241,7 +250,10 @@ export function createLLMProvider(config: ProviderConfig): TranslationProvider {
               ? adapter.buildStreamBody(config, buildBatchInstructions(req.targetLang), streamOpts)
               : adapter.buildStreamBody(config, buildBatchPrompt(req.targetLang, req.chunks)),
           );
-          const resp = await fetch(url, { method: 'POST', headers, signal, body });
+          const resp = await fetch(url, {
+            method: 'POST', headers, signal, body,
+            ...(config.apiKey ? { redirect: 'error' as const } : {}),
+          });
           if (!resp.ok) {
             const errorType = classifyError(null, resp.status);
             return {
@@ -271,7 +283,7 @@ export function createLLMProvider(config: ProviderConfig): TranslationProvider {
             } as TranslateResult;
           }
           return { translatedText: filter.finish() } as TranslateResult;
-        });
+        }, externalSignal);
 
         const result: BatchTranslateResult = { missingChunkIds: parser.finish() };
         if (streamResult.error) result.error = streamResult.error;

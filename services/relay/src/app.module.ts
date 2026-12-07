@@ -12,6 +12,8 @@ import { HealthController } from './health/health.controller.js';
 import { ProxyThrottlerGuard } from './rate-limit/proxy-throttler.guard.js';
 import { RedisModule } from './redis/redis.module.js';
 import { loadEnv } from './config/env.js';
+import { PublicationController } from './publication/publication.controller.js';
+import { PublicationService } from './publication/publication.service.js';
 
 @Module({
   imports: [
@@ -38,7 +40,7 @@ import { loadEnv } from './config/env.js';
       },
     }),
   ],
-  controllers: [CacheController, HealthController],
-  providers: [CacheService, { provide: APP_GUARD, useClass: ProxyThrottlerGuard }],
+  controllers: [CacheController, PublicationController, HealthController],
+  providers: [CacheService, PublicationService, { provide: APP_GUARD, useClass: ProxyThrottlerGuard }],
 })
 export class AppModule {}

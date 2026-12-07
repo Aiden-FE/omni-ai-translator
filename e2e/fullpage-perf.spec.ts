@@ -39,6 +39,7 @@ test.beforeEach(() => {
  */
 async function loadSyntheticPage(context: BrowserContext, segmentCount: number): Promise<Page> {
   const page = await context.newPage();
+  page.on('dialog', async (dialog) => { await dialog.accept(); });
   await page.goto(testPageUrl);
   await page.evaluate((n) => {
     document.body.replaceChildren();
@@ -64,7 +65,9 @@ async function configureMockProvider(context: BrowserContext, extensionId: strin
   await card.locator('input[placeholder="名称"]').fill('perf-mock');
   await card.getByTestId('base-url').fill(`${mockBaseUrl}/v1`);
   await card.locator('input[placeholder="模型名"]').fill('mock-model');
-  await card.getByRole('button', { name: '启用' }).click();
+  await card.getByRole('button', { name: '保存', exact: true }).click();
+  await card.getByRole('button', { name: '启用', exact: true }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 }
 

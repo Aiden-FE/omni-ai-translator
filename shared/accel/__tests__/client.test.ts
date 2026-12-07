@@ -1,6 +1,8 @@
 // 加速客户端单测 — 锁 fail-open 语义（ADR-0002/0004）。
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { accelCommit, accelHealth, accelLookup, newAccelId } from '../client';
+import { createHash } from 'node:crypto';
+import { accelCommit, accelHealth, accelLookup, newAccelId, requestCommit } from '../client';
+import { OFFICIAL_ACCEL_ENDPOINT } from '../config';
 
 const ENDPOINT = 'https://accel.example.com';
 const originalFetch = globalThis.fetch;
@@ -84,7 +86,6 @@ describe('accelLookup', () => {
   });
 
   it('超时 → 空 hits（fail-open）', async () => {
-    vi.useFakeTimers();
     let aborted = false;
     globalThis.fetch = ((_url: string, init: RequestInit) =>
       new Promise((_resolve, reject) => {
@@ -94,11 +95,8 @@ describe('accelLookup', () => {
         });
       })) as unknown as typeof fetch;
 
-    const pending = accelLookup(ENDPOINT, [], 50);
-    await vi.advanceTimersByTimeAsync(60);
-    await expect(pending).resolves.toEqual([]);
+    await expect(accelLookup(ENDPOINT, [], 25)).resolves.toEqual([]);
     expect(aborted).toBe(true);
-    vi.useRealTimers();
   });
 });
 
@@ -166,6 +164,36 @@ describe('accelHealth', () => {
     await accelHealth(ENDPOINT);
     expect(spy.mock.calls[0]![0]).toBe(`${ENDPOINT}/healthz`);
   });
+});
+
+it('sends only locally approved digests and candidate translations to the official node', async () => {
+  const digest = createHash('sha256').update('["Public article","","zh-cn"]').digest('hex');
+  const calls: Array<{ url: string; body: unknown; init?: RequestInit }> = [];
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined, init });
+    return url.endsWith('/catalog') ? jsonResponse({ digests: [digest] }) : jsonResponse({ hits: [] });
+  });
+  const listed = { id: 'known', text: 'Public article', targetLang: 'zh-CN', translatedText: '公开文章' };
+  const privateItem = { id: 'private', text: 'Unlisted private text', targetLang: 'zh-CN', translatedText: '未公开' };
+  await accelLookup(OFFICIAL_ACCEL_ENDPOINT, [listed, privateItem]);
+  await requestCommit(OFFICIAL_ACCEL_ENDPOINT, [listed, privateItem]);
+  expect(calls.map(({ url, body }) => ({ url, body }))).toEqual([
+    { url: `${OFFICIAL_ACCEL_ENDPOINT}/v2/cache/catalog`, body: undefined },
+    { url: `${OFFICIAL_ACCEL_ENDPOINT}/v2/cache/lookup`, body: { items: [{ id: 'known', digest }] } },
+    { url: `${OFFICIAL_ACCEL_ENDPOINT}/v2/cache/contribute`, body: { items: [{ id: 'known', digest, translatedText: '公开文章' }] } },
+  ]);
+  expect(calls.every(({ init }) => init?.redirect === 'error' && init.credentials === 'omit')).toBe(true);
+});
+
+it('sends the private token only over a configured secure transport', async () => {
+  const spy = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({ hits: [] }));
+  vi.stubGlobal('fetch', spy);
+  const items = [{ id: 'a', text: 'hello', targetLang: 'zh' }];
+  await accelLookup({ url: ENDPOINT, token: 'node-specific-credential' }, items);
+  await accelLookup({ url: 'http://remote.example.com', token: 'node-specific-credential' }, items);
+  expect(spy).toHaveBeenCalledOnce();
+  const headers = new Headers(spy.mock.calls[0]?.[1]?.headers);
+  expect(headers.get('authorization')).toBe('Bearer node-specific-credential');
 });
 
 describe('newAccelId', () => {

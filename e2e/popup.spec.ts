@@ -100,7 +100,7 @@ test('语言选择器搜索并选择临时目标语言,翻译请求目标语言�
   // 选择临时目标语言:日语。打开下拉,搜索「日语」选中
   const langTrigger = popup.getByRole('combobox', { name: '目标语言' });
   await langTrigger.click();
-  const searchBox = popup.getByRole('searchbox', { name: '搜索语言' });
+  const searchBox = popup.getByRole('combobox', { name: '搜索语言' });
   await searchBox.fill('日语');
   await popup.getByRole('option', { name: /日语.*日本語.*ja/ }).click();
 

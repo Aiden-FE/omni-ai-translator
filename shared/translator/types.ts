@@ -36,5 +36,6 @@ export interface TranslationProvider {
   translateBatchStream?(
     req: BatchTranslateRequest,
     onChunk: (chunk: BatchTranslatedChunk) => void,
+    signal?: AbortSignal,
   ): Promise<BatchTranslateResult>;
 }

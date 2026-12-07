@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
 // LanguageSelect 组件单元测试（#78）：可搜索目标语言选择器
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount } from '@vue/test-utils';
 import { nextTick } from 'vue';
 import LanguageSelect from '../LanguageSelect.vue';
 import { LANGUAGE_CATALOG, findLanguageByCode } from '@/shared/language-catalog';
+
+beforeEach(() => {
+  vi.stubGlobal('browser', { i18n: { getUILanguage: () => 'zh-CN' } });
+});
+
+afterEach(() => vi.unstubAllGlobals());
 
 function mountSelect(props: {
   modelValue?: string;
@@ -222,4 +228,19 @@ describe('LanguageSelect — 选项展示格式', () => {
     expect(text).toContain(entry.nativeName);
     expect(text).toContain('fr');
   });
+});
+
+
+it('键盘浏览向读屏报告高亮候选，Esc 后焦点回到触发器', async () => {
+  const wrapper = mountSelect({ modelValue: 'en' });
+  try {
+    await openDropdown(wrapper);
+    const input = wrapper.get('input[role="combobox"]');
+    await input.trigger('keydown', { key: 'ArrowDown' });
+    const id = input.attributes('aria-activedescendant');
+    expect(wrapper.get(`[id="${id}"]`).attributes('data-code')).toBe('ja');
+    await input.trigger('keydown', { key: 'Escape' });
+    await nextTick();
+    expect(document.activeElement).toBe(wrapper.get('button').element);
+  } finally { wrapper.unmount(); }
 });

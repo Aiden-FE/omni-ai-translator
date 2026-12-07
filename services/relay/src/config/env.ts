@@ -1,63 +1,90 @@
-// 环境变量解析与校验。
-//
-// 见 ADR-0002：TRUST_PROXY 必须在部署于反向代理之后才开启——
-// 默认 false（直连按 socket 地址），置为 true 时 request.ip 取 X-Forwarded-For。
-// 不配的后果：所有经 nginx 的自建者共用 127.0.0.1 一个限流桶，互相挤掉对方。
+import { isIP } from 'node:net';
 
-/** 30 天。译文结果不随时间失效，但脏数据需要可恢复窗口。 */
 export const DEFAULT_TTL_SECONDS = 30 * 24 * 60 * 60;
+const MAX_REQUEST_BYTES = 1_500_000;
 
 export interface RelayEnv {
-  /** 服务监听端口。 */
   port: number;
-  /** Redis 连接串。 */
   redisUrl: string;
-  /** 缓存 TTL（秒）。 */
+  redisConnectTimeoutMs: number;
+  redisCommandTimeoutMs: number;
   ttlSeconds: number;
-  /** 是否信任反向代理。 */
-  trustProxy: boolean;
-  /** lookup 每分钟每 IP 允许次数（宽松）。 */
+  trustProxy: false | string[];
   lookupLimit: number;
-  /** commit 每分钟每 IP 允许次数（严格——写才是成本大头）。 */
   commitLimit: number;
-  /** 限流窗口（秒）。 */
   rateLimitWindowSeconds: number;
+  maxRequestBytes: number;
+  requestTimeoutMs: number;
+  maxInflight: number;
+  lookupMaxInflight: number;
+  commitMaxInflight: number;
 }
 
 export class EnvParseError extends Error {}
 
-function readInt(
-  env: NodeJS.ProcessEnv,
-  key: string,
-  fallback: number,
-  { min }: { min: number },
-): number {
-  const raw = env[key];
-  if (raw === undefined || raw === '') return fallback;
+function readInt(env: NodeJS.ProcessEnv, key: string, fallback: number, max: number): number {
+  const raw = env[key]?.trim();
+  if (!raw) return fallback;
   const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed < min) {
-    throw new EnvParseError(`${key} 必须是 >= ${min} 的整数，实际为 "${raw}"`);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
+    throw new EnvParseError(`${key} must be an integer between 1 and ${max}`);
   }
   return parsed;
 }
 
-function readBool(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boolean {
-  const raw = env[key];
-  if (raw === undefined || raw === '') return fallback;
-  const normalized = raw.trim().toLowerCase();
-  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
-  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
-  throw new EnvParseError(`${key} 必须是 true/false，实际为 "${raw}"`);
+function readTrustedProxies(env: NodeJS.ProcessEnv): RelayEnv['trustProxy'] {
+  const legacy = env.TRUST_PROXY?.trim().toLowerCase();
+  if (legacy && !['0', 'false', 'no', 'off'].includes(legacy)) {
+    throw new EnvParseError('TRUST_PROXY is no longer supported for proxy trust. Set TRUSTED_PROXY_CIDRS to explicit IP addresses or CIDRs.');
+  }
+  const raw = env.TRUSTED_PROXY_CIDRS?.trim();
+  if (!raw) return false;
+  const entries = raw.split(',').map((item) => item.trim());
+  if (entries.length > 64) throw new EnvParseError('TRUSTED_PROXY_CIDRS allows at most 64 entries');
+  for (const entry of entries) {
+    const [address, length, ...rest] = entry.split('/');
+    const family = isIP(address);
+    if (!family || address.includes('%') || rest.length > 0 || (length !== undefined && (
+      !/^\d{1,3}$/.test(length) || Number(length) < 1 || Number(length) > (family === 4 ? 32 : 128)
+    ))) {
+      throw new EnvParseError('TRUSTED_PROXY_CIDRS must contain explicit IP addresses or CIDRs with a nonzero prefix');
+    }
+  }
+  return entries;
+}
+
+function readRedisUrl(env: NodeJS.ProcessEnv): string {
+  const value = env.REDIS_URL?.trim() || 'redis://localhost:6379';
+  try {
+    const url = new URL(value);
+    if (!['redis:', 'rediss:'].includes(url.protocol) || !url.hostname || url.search || url.hash) {
+      throw new Error();
+    }
+    if (env.REDIS_PASSWORD_FILE && url.password) {
+      throw new EnvParseError('Set either a password in REDIS_URL or REDIS_PASSWORD_FILE');
+    }
+    return value;
+  } catch (error) {
+    if (error instanceof EnvParseError) throw error;
+    throw new EnvParseError('REDIS_URL must be a redis:// or rediss:// URL without a query or fragment');
+  }
 }
 
 export function loadEnv(env: NodeJS.ProcessEnv = process.env): RelayEnv {
   return {
-    port: readInt(env, 'PORT', 3000, { min: 1 }),
-    redisUrl: env.REDIS_URL?.trim() || 'redis://localhost:6379',
-    ttlSeconds: readInt(env, 'CACHE_TTL_SECONDS', DEFAULT_TTL_SECONDS, { min: 1 }),
-    trustProxy: readBool(env, 'TRUST_PROXY', false),
-    lookupLimit: readInt(env, 'RATE_LIMIT_LOOKUP', 120, { min: 1 }),
-    commitLimit: readInt(env, 'RATE_LIMIT_COMMIT', 30, { min: 1 }),
-    rateLimitWindowSeconds: readInt(env, 'RATE_LIMIT_WINDOW_SECONDS', 60, { min: 1 }),
+    port: readInt(env, 'PORT', 3000, 65_535),
+    redisUrl: readRedisUrl(env),
+    redisConnectTimeoutMs: readInt(env, 'REDIS_CONNECT_TIMEOUT_MS', 3_000, 30_000),
+    redisCommandTimeoutMs: readInt(env, 'REDIS_COMMAND_TIMEOUT_MS', 750, 10_000),
+    ttlSeconds: readInt(env, 'CACHE_TTL_SECONDS', DEFAULT_TTL_SECONDS, 31_536_000),
+    trustProxy: readTrustedProxies(env),
+    lookupLimit: readInt(env, 'RATE_LIMIT_LOOKUP', 120, 10_000),
+    commitLimit: readInt(env, 'RATE_LIMIT_COMMIT', 30, 10_000),
+    rateLimitWindowSeconds: readInt(env, 'RATE_LIMIT_WINDOW_SECONDS', 60, 3_600),
+    maxRequestBytes: readInt(env, 'MAX_REQUEST_BYTES', MAX_REQUEST_BYTES, MAX_REQUEST_BYTES),
+    requestTimeoutMs: readInt(env, 'REQUEST_TIMEOUT_MS', 10_000, 60_000),
+    maxInflight: readInt(env, 'MAX_INFLIGHT', 64, 1024),
+    lookupMaxInflight: readInt(env, 'LOOKUP_MAX_INFLIGHT', 32, 1024),
+    commitMaxInflight: readInt(env, 'COMMIT_MAX_INFLIGHT', 8, 1024),
   };
 }

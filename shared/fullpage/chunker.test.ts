@@ -55,12 +55,9 @@ function createTickRecorder(budgetMs: number): {
     scheduler: {
       budgetMs,
       yield(): Promise<void> {
+        if (lastResume !== null) maxTick = Math.max(maxTick, performance.now() - lastResume);
         return new Promise<void>((resolve) => {
           setTimeout(() => {
-            if (lastResume !== null) {
-              const tick = performance.now() - lastResume;
-              if (tick > maxTick) maxTick = tick;
-            }
             lastResume = performance.now();
             yields += 1;
             resolve();
@@ -68,7 +65,7 @@ function createTickRecorder(budgetMs: number): {
         });
       },
     },
-    getMaxTickMs() { return maxTick; },
+    getMaxTickMs() { return Math.max(maxTick, lastResume === null ? 0 : performance.now() - lastResume); },
     getTotalYields() { return yields; },
   };
 }

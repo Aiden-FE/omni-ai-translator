@@ -62,6 +62,12 @@ function redactApiKey(message: string, apiKey?: string): string {
   return apiKey ? message.split(apiKey).join('[REDACTED]') : message;
 }
 
+const INCOMPLETE_STREAM = { failure: '翻译流提前结束，请重试', errorType: 'network' } as const;
+
+function streamFailure(message: string, apiKey?: string): { failure: string; errorType: ErrorType } {
+  return { failure: redactApiKey(message, apiKey), errorType: 'unreachable' };
+}
+
 /** 从 ReadableStream 逐行 yield（处理跨 chunk 行拼接）。 */
 export async function* readLines(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -130,21 +136,28 @@ const openaiCompletionsAdapter: LlmProtocolAdapter = {
     temperature: 0.3,
     stream: true,
   }),
-  readStream: async (reader, onDelta) => {
+  readStream: async (reader, onDelta, provider) => {
     for await (const line of readLines(reader)) {
       const data = parseDataLine(line);
       if (!data) continue;
-      if (data === '[DONE]') break;
+      if (data === '[DONE]') return {};
       const parsed = tryParseJson(data);
       if (!isRecord(parsed)) continue;
+      if (isRecord(parsed.error)) {
+        const message = typeof parsed.error.message === 'string' ? parsed.error.message : '兼容接口流式翻译失败';
+        return streamFailure(message, provider.apiKey);
+      }
       const choices = parsed.choices;
       if (!Array.isArray(choices) || choices.length === 0) continue;
       const first = choices[0];
-      if (!isRecord(first) || !isRecord(first.delta)) continue;
-      const content = first.delta.content;
+      if (!isRecord(first)) continue;
+      if (first.finish_reason === 'length' || first.finish_reason === 'content_filter') {
+        return streamFailure('兼容接口未返回完整译文', provider.apiKey);
+      }
+      const content = isRecord(first.delta) ? first.delta.content : undefined;
       if (typeof content === 'string' && content) onDelta(content);
     }
-    return {};
+    return INCOMPLETE_STREAM;
   },
 };
 
@@ -214,17 +227,17 @@ const openaiResponsesAdapter: LlmProtocolAdapter = {
     for await (const line of readLines(reader)) {
       const data = parseDataLine(line);
       if (!data) continue;
-      if (data === '[DONE]') break;
+      if (data === '[DONE]') return {};
       const parsed = tryParseJson(data);
       if (!isRecord(parsed)) continue;
       const failure = extractResponsesStreamFailure(parsed, provider.apiKey);
-      if (failure) return { failure, errorType: 'unreachable' as ErrorType };
-      if (parsed.type === 'response.completed') break;
+      if (failure) return { failure, errorType: 'unreachable' };
+      if (parsed.type === 'response.completed') return {};
       if (parsed.type === 'response.output_text.delta' && typeof parsed.delta === 'string') {
         onDelta(parsed.delta);
       }
     }
-    return {};
+    return INCOMPLETE_STREAM;
   },
 };
 
@@ -265,7 +278,7 @@ const anthropicAdapter: LlmProtocolAdapter = {
     temperature: 0.3,
     stream: true,
   }),
-  readStream: async (reader, onDelta) => {
+  readStream: async (reader, onDelta, provider) => {
     let currentEvent = '';
     for await (const line of readLines(reader)) {
       const trimmed = line.trim();
@@ -279,17 +292,22 @@ const anthropicAdapter: LlmProtocolAdapter = {
       }
       const data = parseDataLine(trimmed);
       if (data === null) continue;
-      if (currentEvent === 'message_stop') break;
-      if (currentEvent === 'content_block_delta') {
-        const parsed = tryParseJson(data);
-        if (!isRecord(parsed)) continue;
-        const delta = parsed.delta;
-        if (isRecord(delta) && typeof delta.text === 'string') {
-          onDelta(delta.text);
-        }
+      const parsed = tryParseJson(data);
+      if (currentEvent === 'error' || (isRecord(parsed) && parsed.type === 'error')) {
+        const error = isRecord(parsed) && isRecord(parsed.error) ? parsed.error : null;
+        const message = typeof error?.message === 'string' ? error.message : 'Anthropic 流式翻译失败';
+        return streamFailure(message, provider.apiKey);
+      }
+      if (currentEvent === 'message_stop' || (isRecord(parsed) && parsed.type === 'message_stop')) return {};
+      if (!isRecord(parsed) || !isRecord(parsed.delta)) continue;
+      if (currentEvent === 'message_delta' && ['max_tokens', 'refusal'].includes(String(parsed.delta.stop_reason))) {
+        return streamFailure('Anthropic 未返回完整译文', provider.apiKey);
+      }
+      if (currentEvent === 'content_block_delta' && typeof parsed.delta.text === 'string') {
+        onDelta(parsed.delta.text);
       }
     }
-    return {};
+    return INCOMPLETE_STREAM;
   },
 };
 
@@ -320,19 +338,23 @@ const ollamaAdapter: LlmProtocolAdapter = {
     messages: [{ role: 'user', content: prompt }],
     options: { temperature: 0.3 },
   }),
-  readStream: async (reader, onDelta) => {
+  readStream: async (reader, onDelta, provider) => {
     for await (const line of readLines(reader)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       const parsed = tryParseJson(trimmed);
       if (!isRecord(parsed)) continue;
+      if (typeof parsed.error === 'string') return streamFailure(parsed.error, provider.apiKey);
       const message = parsed.message;
       if (isRecord(message) && typeof message.content === 'string' && message.content) {
         onDelta(message.content);
       }
-      if (parsed.done === true) break;
+      if (parsed.done === true) {
+        if (parsed.done_reason === 'length') return streamFailure('Ollama 未返回完整译文');
+        return {};
+      }
     }
-    return {};
+    return INCOMPLETE_STREAM;
   },
 };
 

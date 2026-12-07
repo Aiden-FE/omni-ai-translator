@@ -11,6 +11,7 @@ import App from '@/entrypoints/popup/App.vue';
 const settingsFixture = {
   activeProviderId: null as string | null,
   defaultTargetLang: 'zh-CN',
+  uiLanguage: 'zh-CN' as const,
 };
 
 vi.mock('@/shared/storage', () => ({
@@ -63,6 +64,7 @@ function stubBrowser(options: {
 } = {}) {
   const ports = options.ports ?? [];
   const sendMessage = vi.fn(async (message: Message) => {
+    if (message.type === 'get-recipient') return '微软（不可用时转 Google）';
     if (message.type === 'get-active-sources') {
       return {
         sources: [
@@ -314,7 +316,8 @@ describe('popup 错误横幅 / 重试 / 复制译文 (#80)', () => {
         connect: vi.fn(() => queue.shift()!.port),
         openOptionsPage: vi.fn(),
         sendMessage: vi.fn(async (message: Message) => {
-          if (message.type === 'get-active-sources') {
+          if (message.type === 'get-recipient') return '微软（不可用时转 Google）';
+    if (message.type === 'get-active-sources') {
             return {
               sources: [
                 { id: 'builtin:microsoft', name: '微软翻译', type: 'microsoft' },
@@ -421,6 +424,7 @@ describe('popup 错误横幅 / 重试 / 复制译文 (#80)', () => {
       text: 'hello',
       targetLang: 'ja',
       accel: { skipLookup: true },
+      recipient: '微软（不可用时转 Google）',
     });
     expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   });

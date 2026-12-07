@@ -10,6 +10,8 @@
  * - 「测试连通」打 /healthz，区分「节点不可达」与「节点活着但 Redis 挂了」
  */
 import { ref, onMounted, computed } from 'vue';
+import { accelMessages } from '@/shared/i18n/settings';
+import { useUiLocale } from '@/shared/i18n/vue';
 import {
   OFFICIAL_ACCEL_ENDPOINT,
   accelHealth,
@@ -17,27 +19,51 @@ import {
 } from '@/shared/accel';
 import {
   getSettings,
-  setSettings,
+  mutateConfig,
   getConfirmedAccelUrl,
-  setConfirmedAccelUrl,
+
 } from '@/shared/storage';
+import { accelAddressFor, isSecureAccelEndpoint } from '@/shared/accel/config';
 import Button from '@/shared/ui/components/button/Button.vue';
 import Card from '@/shared/ui/components/card/Card.vue';
 import Input from '@/shared/ui/components/input/Input.vue';
 import Label from '@/shared/ui/components/label/Label.vue';
 import Badge from '@/shared/ui/components/badge/Badge.vue';
-import type { Settings } from '@/shared/types';
 
 type AccelMode = 'off' | 'official' | 'custom';
+type TestFeedback =
+  | { state: 'testing' | 'missingNode' | 'redisDown' }
+  | { state: 'ready'; version: string }
+  | { state: 'failed'; reason: string };
+type TokenFeedback = { key: 'tokenSaved' | 'tokenCleared' | 'tokenSaveFailed' } | { detail: string };
+
+const locale = useUiLocale();
+const copy = computed(() => accelMessages[locale.value]);
 
 const mode = ref<AccelMode>('off');
 const customUrl = ref('');
+const privateToken = ref('');
+const tokenState = ref<TokenFeedback | null>(null);
+const tokenFeedback = computed(() => {
+  const message = tokenState.value;
+  return message ? ('key' in message ? copy.value[message.key] : message.detail) : '';
+});
 const scopeAll = ref(false);
 /** 未经确认的第三方 URL 暂存于此：确认前不写入设置。 */
 const pendingCustomUrl = ref<string | null>(null);
-const testMsg = ref('');
-const testOk = ref(false);
+const testState = ref<TestFeedback | null>(null);
 const testing = ref(false);
+const testMsg = computed(() => {
+  const message = testState.value;
+  switch (message?.state) {
+    case 'testing': return copy.value.testing;
+    case 'missingNode': return copy.value.testMissingNode;
+    case 'ready': return copy.value.testReady(message.version);
+    case 'redisDown': return copy.value.testRedisDown;
+    case 'failed': return copy.value.testFailure(message.reason);
+    default: return '';
+  }
+});
 
 /** 归一化后的自定义 URL；为空表示未填或非法。 */
 const normalizedCustom = computed(() => normalizeAccelEndpoint(customUrl.value));
@@ -71,21 +97,16 @@ onMounted(async () => {
   }
 });
 
-async function persist(endpoint: string | null): Promise<void> {
-  const settings: Settings = await getSettings();
-  await setSettings({
-    ...settings,
-    accelEndpoint: endpoint,
-    accelScope: scopeAll.value ? 'all' : 'builtin',
-  });
-  testMsg.value = '';
-  testOk.value = false;
+async function persist(endpoint: string | null, confirmed = false): Promise<void> {
+  await mutateConfig({ kind: 'accel-endpoint', endpoint, confirmed });
+  testState.value = null;
 }
 
 async function onModeChange(next: AccelMode): Promise<void> {
   mode.value = next;
-  testMsg.value = '';
-  testOk.value = false;
+  privateToken.value = '';
+  tokenState.value = null;
+  testState.value = null;
 
   if (next === 'off') {
     pendingCustomUrl.value = null;
@@ -134,41 +155,50 @@ async function confirmThirdParty(): Promise<void> {
   if (mode.value !== 'custom') return;
   const url = normalizedCustom.value;
   if (url === null) return;
-  await setConfirmedAccelUrl(url);
+  await persist(url, true);
   pendingCustomUrl.value = url;
-  await persist(url);
 }
 
 async function onCustomInputChange(): Promise<void> {
   if (mode.value !== 'custom') return;
+  privateToken.value = '';
+  tokenState.value = null;
   await attemptCustomActivation();
 }
 
 async function onScopeChange(): Promise<void> {
-  await persist(effectiveEndpoint.value);
+  await mutateConfig({ kind: 'accel-scope', scope: scopeAll.value ? 'all' : 'builtin' });
+}
+
+async function savePrivateToken(): Promise<void> {
+  const endpoint = effectiveEndpoint.value;
+  if (!endpoint || mode.value === 'off') return;
+  try {
+    await mutateConfig({ kind: 'accel-credential', endpoint, token: privateToken.value });
+    privateToken.value = '';
+    const saved = (await getSettings()).accelCredential?.endpoint === endpoint;
+    tokenState.value = { key: saved ? 'tokenSaved' : 'tokenCleared' };
+  } catch (error) {
+    tokenState.value = error instanceof Error ? { detail: error.message } : { key: 'tokenSaveFailed' };
+  }
 }
 
 async function testAccel(): Promise<void> {
   const endpoint = effectiveEndpoint.value;
   if (endpoint === null) {
-    testMsg.value = '请先选择或填写加速节点';
-    testOk.value = false;
+    testState.value = { state: 'missingNode' };
     return;
   }
   testing.value = true;
-  testMsg.value = '测试中…';
-  testOk.value = false;
-  const result = await accelHealth(endpoint);
+  testState.value = { state: 'testing' };
+  const result = await accelHealth(accelAddressFor(await getSettings(), endpoint));
   testing.value = false;
   if (result.reachable && result.redis === 'ok') {
-    testOk.value = true;
-    testMsg.value = `连接正常（服务版本 v${result.version}，缓存就绪）`;
+    testState.value = { state: 'ready', version: result.version };
   } else if (result.reachable) {
-    testOk.value = false;
-    testMsg.value = '节点可访问，但缓存（Redis）未就绪，请检查服务端 Redis 配置';
+    testState.value = { state: 'redisDown' };
   } else {
-    testOk.value = false;
-    testMsg.value = `无法连接：${result.reason}`;
+    testState.value = { state: 'failed', reason: result.reason };
   }
 }
 </script>
@@ -176,16 +206,15 @@ async function testAccel(): Promise<void> {
 <template>
   <Card class="space-y-3 p-3">
     <div class="space-y-1">
-      <Label>翻译加速</Label>
+      <Label>{{ copy.title }}</Label>
       <p class="text-xs leading-5 text-muted-foreground">
-        开启后，翻译前会先向加速节点查询缓存：命中的直接展示，未命中的照常翻译并写回缓存。
-        加速节点<strong>不会收到你的 API Key</strong>，但会看到被翻译的原文。
+        {{ copy.description }}
       </p>
     </div>
 
     <fieldset class="space-y-2">
       <legend class="sr-only">
-        加速节点
+        {{ copy.node }}
       </legend>
 
       <label class="flex items-start gap-2">
@@ -197,7 +226,7 @@ async function testAccel(): Promise<void> {
           @change="onModeChange('off')"
         >
         <span class="min-w-0 flex-1 text-xs leading-5">
-          不使用加速<span class="text-muted-foreground">（默认）</span>
+          {{ copy.off }}<span class="text-muted-foreground">{{ copy.default }}</span>
         </span>
       </label>
 
@@ -211,22 +240,34 @@ async function testAccel(): Promise<void> {
           @change="onModeChange('official')"
         >
         <span class="min-w-0 flex-1 text-xs leading-5">
-          官方加速节点
-          <span class="block text-muted-foreground">{{ OFFICIAL_ACCEL_ENDPOINT }}</span>
+          {{ copy.official }}
+          <span class="block text-muted-foreground">{{ copy.officialHint }}</span>
         </span>
       </label>
 
-      <label class="flex items-start gap-2">
-        <input
-          type="radio"
-          name="accel-mode"
-          value="custom"
-          data-testid="accel-custom"
-          :checked="mode === 'custom'"
-          @change="onModeChange('custom')"
+      <div class="flex items-center gap-2">
+        <label class="flex items-center gap-2">
+          <input
+            type="radio"
+            name="accel-mode"
+            value="custom"
+            data-testid="accel-custom"
+            :checked="mode === 'custom'"
+            @change="onModeChange('custom')"
+          >
+          <span class="text-xs leading-5">{{ copy.custom }}</span>
+        </label>
+        <a
+          href="https://aiden-fe.github.io/omni-ai-translator/relay/#quickstart"
+          target="_blank"
+          rel="noopener noreferrer"
+          :aria-label="copy.guideLabel"
+          :title="copy.guide"
+          class="inline-flex size-5 shrink-0 items-center justify-center rounded-full border text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
         >
-        <span class="min-w-0 flex-1 text-xs leading-5">自定义节点地址</span>
-      </label>
+          <span aria-hidden="true">?</span>
+        </a>
+      </div>
     </fieldset>
 
     <div
@@ -237,14 +278,14 @@ async function testAccel(): Promise<void> {
         v-model="customUrl"
         data-testid="accel-custom-url"
         placeholder="https://accel.example.com"
-        aria-label="加速节点地址"
+        :aria-label="copy.addressLabel"
         @change="onCustomInputChange"
       />
       <p
         v-if="customInvalid"
         class="text-xs text-destructive"
       >
-        请输入 http(s) 开头的完整地址。
+        {{ copy.invalidAddress }}
       </p>
     </div>
 
@@ -255,9 +296,7 @@ async function testAccel(): Promise<void> {
       data-testid="accel-confirm"
     >
       <p class="text-xs leading-5">
-        <strong>请确认你信任该节点：</strong>它可以看到你翻译的<strong>每一段原文</strong>，
-        并且可以返回<strong>任意内容</strong>作为译文，插件无法验证其是否被篡改。
-        你的 API Key 不会发往该节点。
+        <strong>{{ copy.trustLabel }}</strong>{{ copy.trustSees }}<strong>{{ copy.allOriginalText }}</strong>{{ copy.trustReturns }}<strong>{{ copy.arbitraryContent }}</strong>{{ copy.trustWarning }}
       </p>
       <div class="flex gap-2">
         <Button
@@ -265,13 +304,40 @@ async function testAccel(): Promise<void> {
           data-testid="accel-confirm-accept"
           @click="confirmThirdParty"
         >
-          我已了解，启用
+          {{ copy.confirm }}
         </Button>
       </div>
     </div>
 
+    <div
+      v-if="mode !== 'off' && effectiveEndpoint && isSecureAccelEndpoint(effectiveEndpoint)"
+      class="space-y-2"
+    >
+      <Label for="accel-private-token">{{ mode === 'official' ? copy.contributorToken : copy.privateToken }}</Label>
+      <Input
+        id="accel-private-token"
+        v-model="privateToken"
+        type="password"
+        autocomplete="off"
+      />
+      <Button
+        size="sm"
+        variant="outline"
+        @click="savePrivateToken"
+      >
+        {{ copy.saveToken }}
+      </Button>
+      <p
+        v-if="tokenFeedback"
+        role="status"
+        class="text-xs"
+      >
+        {{ tokenFeedback }}
+      </p>
+    </div>
+
     <div class="space-y-2">
-      <Label>加速范围</Label>
+      <Label>{{ copy.scope }}</Label>
       <label class="flex items-start gap-2">
         <input
           type="radio"
@@ -282,7 +348,7 @@ async function testAccel(): Promise<void> {
           @change="scopeAll = false; onScopeChange()"
         >
         <span class="min-w-0 flex-1 text-xs leading-5">
-          仅免 Key 翻译源<span class="block text-muted-foreground">默认。你的自有源原文不会外发。</span>
+          {{ copy.builtinScope }}<span class="block text-muted-foreground">{{ copy.builtinScopeHint }}</span>
         </span>
       </label>
       <label class="flex items-start gap-2">
@@ -295,7 +361,7 @@ async function testAccel(): Promise<void> {
           @change="scopeAll = true; onScopeChange()"
         >
         <span class="min-w-0 flex-1 text-xs leading-5">
-          所有翻译源<span class="block text-muted-foreground">自有源的原文也会发往加速节点。</span>
+          {{ copy.allSources }}<span class="block text-muted-foreground">{{ copy.allSourcesHint }}</span>
         </span>
       </label>
     </div>
@@ -307,12 +373,12 @@ async function testAccel(): Promise<void> {
         data-testid="accel-test"
         @click="testAccel"
       >
-        {{ testing ? '测试中…' : '测试连通' }}
+        {{ testing ? copy.testing : copy.test }}
       </Button>
       <Badge
         v-if="testMsg"
         class="test-msg inline"
-        :variant="testOk ? 'default' : 'secondary'"
+        :variant="testState?.state === 'ready' ? 'default' : 'secondary'"
         data-testid="accel-test-msg"
       >
         {{ testMsg }}

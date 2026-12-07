@@ -99,6 +99,7 @@ async function main() {
     const optionsPage = await context.newPage();
     await optionsPage.goto(`chrome-extension://${extensionId}/options.html`);
     await optionsPage.waitForLoadState('networkidle');
+    await optionsPage.getByRole('combobox', { name: /^(界面语言|Interface language)$/ }).selectOption('zh-CN');
 
     await optionsPage.getByRole('button', { name: '+ 添加提供方' }).click();
     const cards = optionsPage.locator('.provider-card');
@@ -106,7 +107,8 @@ async function main() {
     await card.locator('input[placeholder="名称"]').fill('OpenAI');
     await card.getByTestId('base-url').fill(`${mockUrl}/v1`);
     await card.locator('input[placeholder="模型名"]').fill('gpt-4o-mini');
-    await card.getByRole('button', { name: '启用' }).click();
+    await card.getByRole('button', { name: '保存', exact: true }).click();
+    await card.getByRole('button', { name: '启用', exact: true }).click();
     await optionsPage.waitForTimeout(800);
 
     // Text translation workbench.
@@ -125,6 +127,7 @@ async function main() {
 
     // Selection translation overlay.
     const selectionPage = await context.newPage();
+    selectionPage.on('dialog', (dialog) => dialog.accept());
     await selectionPage.goto(`file://${demoPage}`);
     await selectionPage.waitForLoadState('networkidle');
     const selectable = selectionPage.locator('#selectable');
@@ -169,6 +172,7 @@ async function main() {
 
     // Full-page bilingual translation and its live toolbar.
     const fullpage = await context.newPage();
+    fullpage.on('dialog', (dialog) => dialog.accept());
     await fullpage.goto(`file://${demoPage}`);
     await fullpage.waitForLoadState('networkidle');
     await fullpage.evaluate(() => {

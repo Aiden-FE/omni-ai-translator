@@ -1,28 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { buildCacheKey, CACHE_KEY_PREFIX, normalizeText } from './cache-key.js';
-
-describe('normalizeText', () => {
-  it('NFKC 归一全角与兼容字符', () => {
-    // 全角括号（（））经 NFKC 变半角；兼容字符 ① 变 1
-    expect(normalizeText('（①）')).toBe('(1)');
-  });
-
-  it('trim 去除首尾空白', () => {
-    expect(normalizeText('  hello  ')).toBe('hello');
-  });
-
-  it('折叠连续空白为一个空格', () => {
-    // 同一段落在不同 HTML 缩进下会得到 "a  b" 与 "a b"，
-    // 不折叠会产生两条重复缓存
-    expect(normalizeText('a  \n\t b')).toBe('a b');
-  });
-});
+import { buildCacheKey, CACHE_KEY_PREFIX } from './cache-key.js';
 
 describe('buildCacheKey', () => {
-  it('同一原文经不同缩进/全角变化后得到同一 key', () => {
-    const a = buildCacheKey({ text: '  你好  世界 ', targetLang: 'zh' });
-    const b = buildCacheKey({ text: '你好　世界', targetLang: 'zh' });
-    expect(a).toBe(b);
+  it.each([
+    ['10³ meters', '103 meters'],
+    ['one\ntwo', 'one two'],
+    ['a  b', 'a b'],
+  ])('preserves different source texts %j and %j', (first, second) => {
+    const a = buildCacheKey({ text: first, targetLang: 'zh' });
+    const b = buildCacheKey({ text: second, targetLang: 'zh' });
+    expect(a).not.toBe(b);
+  });
+
+  it('separates new entries from the old lossy namespace', () => {
+    expect(buildCacheKey({ text: 'hello', targetLang: 'zh' })).toMatch(/^omni:accel:private-v1:/);
   });
 
   it('目标语言不同 → key 不同', () => {

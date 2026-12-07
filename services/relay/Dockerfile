@@ -60,8 +60,9 @@ LABEL org.opencontainers.image.title="Omni AI Translator Relay" \
 COPY --from=builder /relay-runtime ./
 COPY --from=builder /app/services/relay/dist ./dist
 
-# 以非 root 运行
-USER node
+# The Node Alpine image reserves uid/gid 1000 for the node user. Application
+# artifacts remain root-owned so the runtime uid cannot rewrite its executable files.
+USER 1000:1000
 
 EXPOSE 3000
 

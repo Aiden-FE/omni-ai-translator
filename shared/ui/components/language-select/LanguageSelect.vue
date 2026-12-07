@@ -4,7 +4,10 @@ defineOptions({ name: 'LanguageSelect' });
 // 可搜索目标语言选择器（#78）：基于共享目录 LANGUAGE_CATALOG。
 // 选项展示「中文名 / 原文名 · 代码」，支持按代码 / 中文名 / 原文名搜索；
 // 选中后 emit update:modelValue（BCP 47 代码）。供文本翻译与设置复用。
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
+import { useUiLocale } from '@/shared/i18n/vue';
+import { configMessages } from '@/shared/i18n/config';
+import type { UiLocale } from '@/shared/i18n/locale';
 import {
   LANGUAGE_CATALOG,
   filterLanguages,
@@ -13,7 +16,25 @@ import {
 } from '@/shared/language-catalog';
 
 /** 浏览器首选语言哨兵值（#81）：空字符串表示未配置，跟随 navigator.language */
-const BROWSER_DEFAULT_LABEL = '跟随浏览器语言';
+const locale = useUiLocale();
+const englishNames = new Intl.DisplayNames('en', { type: 'language', fallback: 'none' });
+const zh = { choose: '选择目标语言', searchPlaceholder: '搜索语言或代码', search: '搜索语言', empty: '没有匹配的语言' };
+const labels: Record<UiLocale, typeof zh> = {
+  'zh-CN': zh,
+  en: { choose: 'Choose target language', searchPlaceholder: 'Search languages or codes', search: 'Search languages', empty: 'No matching languages' },
+};
+const copy = computed(() => labels[locale.value]);
+const browserEntry = computed<LanguageEntry>(() => ({ code: '', zhName: configMessages[locale.value].browserLanguage, nativeName: '' }));
+
+function languageName(entry: LanguageEntry): string {
+  return locale.value === 'en' && entry.code
+    ? englishNames.of(entry.code) ?? entry.nativeName
+    : entry.zhName;
+}
+
+function showNativeName(entry: LanguageEntry): boolean {
+  return !!entry.nativeName && (locale.value === 'zh-CN' || entry.nativeName !== languageName(entry));
+}
 
 const props = defineProps<{
   /** 当前选中的 BCP 47 语言代码；空字符串表示浏览器首选语言（仅 allowBrowserDefault） */
@@ -34,6 +55,7 @@ const emit = defineEmits<{
   (event: 'update:modelValue', value: string): void;
 }>();
 
+const listId = `language-list-${useId()}`;
 const open = ref(false);
 const query = ref('');
 const activeIndex = ref(0);
@@ -42,7 +64,13 @@ const triggerEl = ref<HTMLButtonElement | null>(null);
 const rootEl = ref<HTMLElement | null>(null);
 const isWorkbench = computed(() => props.variant === 'workbench');
 
-const filtered = computed(() => filterLanguages(query.value));
+const filtered = computed(() => {
+  if (locale.value === 'zh-CN') return filterLanguages(query.value);
+  const value = query.value.trim().toLowerCase();
+  return LANGUAGE_CATALOG.filter((entry) =>
+    [entry.code, entry.zhName, entry.nativeName, languageName(entry)].some((field) => field.toLowerCase().includes(value)),
+  );
+});
 
 const isBrowserDefault = computed(
   () => props.allowBrowserDefault === true && props.modelValue === '',
@@ -51,22 +79,20 @@ const isBrowserDefault = computed(
 // 浏览器选项参与搜索：关键词命中即展示（#81）
 function matchesBrowserDefault(rawQuery: string): boolean {
   const q = rawQuery.trim().toLowerCase();
-  return q === '' || BROWSER_DEFAULT_LABEL.includes(q);
+  return q === '' || browserEntry.value.zhName.toLowerCase().includes(q);
 }
 
 const showBrowserDefault = computed(
   () => props.allowBrowserDefault === true && matchesBrowserDefault(query.value),
 );
 
-const browserEntry: LanguageEntry = { code: '', zhName: BROWSER_DEFAULT_LABEL, nativeName: '' };
-
 /** 弹层选项列表：浏览器选项置顶（展示时），后接目录匹配项 */
 const entries = computed<readonly LanguageEntry[]>(() => (
-  showBrowserDefault.value ? [browserEntry, ...filtered.value] : filtered.value
+  showBrowserDefault.value ? [browserEntry.value, ...filtered.value] : filtered.value
 ));
 
 const selected = computed<LanguageEntry>(() => {
-  if (isBrowserDefault.value) return browserEntry;
+  if (isBrowserDefault.value) return browserEntry.value;
   return findLanguageByCode(props.modelValue) ?? LANGUAGE_CATALOG[0];
 });
 
@@ -98,12 +124,14 @@ defineExpose({ focusTrigger });
 function select(code: string) {
   emit('update:modelValue', code);
   closeDropdown();
+  void nextTick(focusTrigger);
 }
 
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     event.preventDefault();
     closeDropdown();
+    void nextTick(focusTrigger);
     return;
   }
   if (event.key === 'ArrowDown') {
@@ -142,7 +170,7 @@ watch(open, (isOpen) => {
 });
 
 // 查询变化后保持高亮项有效
-watch(query, () => {
+watch([query, locale], () => {
   resetActiveIndex();
 });
 
@@ -164,7 +192,7 @@ onBeforeUnmount(() => {
       class="language-select-trigger"
       :class="isWorkbench ? 'language-select-trigger--workbench' : 'language-select-trigger--compact'"
       :aria-expanded="open"
-      :aria-haspopup="true"
+      aria-haspopup="dialog"
       :aria-label="ariaLabel"
       :disabled="disabled"
       @click="openDropdown"
@@ -175,7 +203,7 @@ onBeforeUnmount(() => {
         class="language-select-context"
       >{{ label }}</span>
       <strong class="language-select-name">
-        {{ selected.zhName }}<template v-if="isWorkbench && selected.nativeName"> / {{ selected.nativeName }}</template>
+        {{ languageName(selected) }}<template v-if="isWorkbench && showNativeName(selected)"> / {{ selected.nativeName }}</template>
       </strong>
       <span
         v-if="selected.code"
@@ -192,7 +220,7 @@ onBeforeUnmount(() => {
       class="language-select-popover"
       :class="isWorkbench ? 'language-select-popover--workbench' : 'language-select-popover--compact'"
       role="dialog"
-      aria-label="选择目标语言"
+      :aria-label="copy.choose"
     >
       <div class="language-select-search">
         <span aria-hidden="true">⌕</span>
@@ -200,19 +228,25 @@ onBeforeUnmount(() => {
           ref="searchInput"
           v-model="query"
           type="search"
-          placeholder="搜索语言或代码"
-          aria-label="搜索语言"
+          role="combobox"
+          aria-expanded="true"
+          aria-autocomplete="list"
+          :aria-controls="listId"
+          :aria-activedescendant="entries.length ? `${listId}-${activeIndex}` : undefined"
+          :placeholder="copy.searchPlaceholder"
+          :aria-label="copy.search"
           autocomplete="off"
           @keydown="onKeydown"
         >
       </div>
       <ul
-        v-if="entries.length"
+        :id="listId"
         class="language-select-options"
         role="listbox"
       >
         <li
           v-for="(entry, index) in entries"
+          :id="`${listId}-${index}`"
           :key="entry.code || 'browser-default'"
           role="option"
           :data-code="entry.code || undefined"
@@ -226,8 +260,8 @@ onBeforeUnmount(() => {
           @click="select(entry.code)"
         >
           <span class="language-select-option-name">
-            <strong>{{ entry.zhName }}</strong>
-            <small v-if="entry.nativeName">{{ entry.nativeName }}</small>
+            <strong>{{ languageName(entry) }}</strong>
+            <small v-if="showNativeName(entry)">{{ entry.nativeName }}</small>
           </span>
           <code v-if="entry.code">{{ entry.code }}</code>
           <span
@@ -238,11 +272,11 @@ onBeforeUnmount(() => {
         </li>
       </ul>
       <p
-        v-else
+        v-if="!entries.length"
         class="language-select-empty"
         role="status"
       >
-        没有匹配的语言
+        {{ copy.empty }}
       </p>
     </div>
   </div>

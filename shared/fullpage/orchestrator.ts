@@ -21,6 +21,8 @@ import {
   restoreAll,
 } from './renderer';
 import { createToolbar, type ToolbarApi } from './toolbar';
+import type { UiLocale } from '@/shared/i18n/locale';
+import { overlayCopy } from '@/shared/i18n/overlays';
 import {
   discoverSegments,
   createIdleChunkerScheduler,
@@ -32,8 +34,7 @@ import {
   createDrainQueue,
   type DrainQueue,
 } from './scheduler';
-import { getTargetLang } from '../target-lang';
-import type { BackgroundCommand, DisplayMode, TranslationCapabilities } from '../types';
+import type { BackgroundCommand, DisplayMode, FullpageSession } from '../types';
 import type { SegmentRecord, SemanticTranslation } from './types';
 
 /** 增量翻译防抖间隔（ms） */
@@ -65,6 +66,7 @@ let strategy: TranslationStrategy | null = null;
 const batchRequestGate = createBatchRequestGate();
 /** 工具栏实例 */
 let toolbar: ToolbarApi | null = null;
+let uiLocale: UiLocale = 'zh-CN';
 /** 增量翻译观察器（仅含初始分段的 active 会话连接） */
 let observer: MutationObserver | null = null;
 /** 已收段元素集合（增量翻译防重复收段） */
@@ -73,6 +75,8 @@ let recordedEls: Set<HTMLElement> = new Set();
 let viewportObserver: ViewportObserver | null = null;
 /** 目标语言：start 时解析一次，传入池 */
 let targetLang = '';
+let sessionId = '';
+let cacheScope = '';
 /** 进行中的 start（并发触发守卫：第二次等待首次完成后按最新状态决策） */
 let startInFlight: Promise<void> | null = null;
 /** 单调递增的会话代次，用于拒绝 restore/restart 前启动的晚到回调。 */
@@ -98,15 +102,23 @@ let microBatch: DrainQueue<SegmentRecord> | null = null;
  */
 let deferredViewport: DrainQueue<SegmentRecord> | null = null;
 
+/** Refresh visible interface text while preserving the current translation session. */
+export function setFullpageUiLocale(locale: UiLocale): void {
+  if (uiLocale === locale) return;
+  uiLocale = locale;
+  toolbar?.setLocale(locale);
+  for (const segment of records) refreshRetryLabel(segment);
+}
+
 /**
  * 启动全文翻译。
  * - 复用路径：active 且 records 非空 → 仅切换显示模式（零 API，复用缓存，验收标准 10）
  * - 全新路径：collectSegments → createToolbar → runPool 逐段渲染 → startObserver
- * - capabilities：background 随 fullpage-translate 命令携带的能力信息；缺省时自行 IPC 查询。
+ * - 新会话先从后台捕获配置快照，并在读取正文前确认接收方。
  */
 export async function start(
   requestedMode: DisplayMode,
-  capabilities?: TranslationCapabilities,
+  approve?: (recipient: string) => boolean,
 ): Promise<void> {
   // 并发触发守卫（如右键菜单连点）：等待进行中的 start 完成，再按最新状态决策，
   // 避免重复收集分段 / 重复挂工具栏 / 重复派发翻译
@@ -120,7 +132,7 @@ export async function start(
     return;
   }
 
-  const p = doStart(requestedMode, capabilities);
+  const p = doStart(requestedMode, approve);
   startInFlight = p;
   try {
     await p;
@@ -134,30 +146,33 @@ export async function start(
 /** 全新启动路径 */
 async function doStart(
   requestedMode: DisplayMode,
-  capabilities?: TranslationCapabilities,
+  approve?: (recipient: string) => boolean,
 ): Promise<void> {
   const generation = ++sessionGeneration;
   clearBatchQueue();
   clearDeferredDrain();
   active = true;
   mode = requestedMode;
-  let resolvedTargetLang: string;
-  let resolvedBatchStreamEnabled: boolean;
+  let session: FullpageSession;
   try {
-    // 目标语言每次启动解析一次（用户配置优先，回退浏览器首选语言）
-    resolvedTargetLang = await getTargetLang();
+    session = await openSession();
     if (!isSessionActive(generation)) return;
-    // 命令已携带 capability 时直接采用，省一次 IPC 往返；否则回退查询
-    resolvedBatchStreamEnabled = capabilities
-      ? capabilities.batchStream
-      : await resolveBatchStreamCapability();
-    if (!isSessionActive(generation)) return;
+    if (approve && !approve(session.recipient)) {
+      cleanupFailedStart(generation);
+      return;
+    }
   } catch (error) {
     cleanupFailedStart(generation);
     throw error;
   }
-  targetLang = resolvedTargetLang;
-  strategy = pickStrategy(resolvedBatchStreamEnabled, {
+  targetLang = session.targetLang;
+  sessionId = session.sessionId;
+  if (cacheScope !== session.cacheScope) {
+    cache = new Map();
+    semanticCache = new Map();
+    cacheScope = session.cacheScope;
+  }
+  strategy = pickStrategy(session.batchStream, {
     cache,
     semanticCache,
     requestGate: batchRequestGate,
@@ -173,7 +188,7 @@ async function doStart(
     },
     onCollapse: handleCollapse,
     onRecall: handleRecall,
-  });
+  }, uiLocale);
   toolbar.setMode(mode);
 
   // 入口先 disconnect 旧 viewportObserver，避免跨会话残留段监听
@@ -280,6 +295,7 @@ async function enqueueSegments(
   if (!strategy) return;
   const ctx: StrategyContext = {
     targetLang,
+    sessionId,
     generation,
     isActive: () => isSessionActive(generation),
     onSettled: (seg) => handleSettled(seg, generation),
@@ -287,16 +303,13 @@ async function enqueueSegments(
   await strategy.enqueue(segs, ctx);
 }
 
-async function resolveBatchStreamCapability(): Promise<boolean> {
-  const capabilities: unknown = await browser.runtime.sendMessage({
-    type: 'get-translation-capabilities',
-  });
-  if (typeof capabilities !== 'object'
-    || capabilities === null
-    || typeof (capabilities as Partial<TranslationCapabilities>).batchStream !== 'boolean') {
-    throw new Error('Invalid translation capabilities response');
+async function openSession(): Promise<FullpageSession> {
+  const response = await browser.runtime.sendMessage({ type: 'start-fullpage-session' });
+  if (!response || typeof response.batchStream !== 'boolean' || !response.sessionId || !response.cacheScope
+    || !response.targetLang || typeof response.recipient !== 'string') {
+    throw new Error(response?.error ?? 'Invalid full-page session response');
   }
-  return (capabilities as TranslationCapabilities).batchStream;
+  return response as FullpageSession;
 }
 
 /** 清理未完成的启动，不保留任何可被误认为 active session 的 DOM 或调度状态。 */
@@ -367,6 +380,7 @@ function queueSegments(segs: SegmentRecord[], generation: number): void {
 
 function clearBatchQueue(): void {
   microBatch?.clear();
+  microBatch = null;
 }
 
 /** 安排视口外段兜底派发；初始发现结束立即安排（delay=0），动态段保留视口优先窗口。 */
@@ -378,6 +392,7 @@ function scheduleDeferredDrain(generation: number, delay = DEFERRED_DRAIN_MS): v
 
 function clearDeferredDrain(): void {
   deferredViewport?.clear();
+  deferredViewport = null;
 }
 
 /** SPA 删除尚未完成的源节点时，从进度与所有注入状态中同步移除该段。 */
@@ -452,8 +467,18 @@ function handleSettled(seg: SegmentRecord, generation: number): void {
     markFailed(seg, () => {
       void handleRetry([seg]);
     });
+    refreshRetryLabel(seg);
     updateFailureCount();
   }
+}
+
+/** The renderer owns badge placement and its retry handler. */
+function refreshRetryLabel(segment: SegmentRecord): void {
+  const button = segment.failedMarkHost?.shadowRoot?.querySelector('button');
+  if (!button) return;
+  const label = overlayCopy[uiLocale].fullpage.retrySegment;
+  button.title = label;
+  button.setAttribute('aria-label', label);
 }
 
 /** 为本轮所有待处理分段挂载加载标记。 */
@@ -527,6 +552,7 @@ async function handleRetry(requestedSegments?: SegmentRecord[]): Promise<void> {
   if (!strategy) return;
   const ctx: StrategyContext = {
     targetLang,
+    sessionId,
     generation,
     isActive: () => isSessionActive(generation),
     onSettled: (seg) => handleSettled(seg, generation),
@@ -560,6 +586,7 @@ function stopObserver(): void {
   observer?.disconnect();
   observer = null;
   addedNodesDebouncer?.cancel();
+  addedNodesDebouncer = null;
 }
 
 /** MutationObserver 回调：聚合 addedNodes，每次 mutation 重置 200ms 防抖 */
@@ -687,6 +714,8 @@ export function __reset(): void {
   sessionGeneration++;
   cache = new Map();
   semanticCache = new Map();
+  sessionId = '';
+  cacheScope = '';
   strategy = null;
   targetLang = '';
   startInFlight = null;

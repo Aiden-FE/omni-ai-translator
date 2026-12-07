@@ -8,7 +8,7 @@ on:
 
 jobs:
   quality:
-    name: typecheck & lint
+    name: extension (typecheck, lint, unit tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,6 +27,48 @@ jobs:
       - run: pnpm typecheck
 
       - run: pnpm lint
+
+      - run: pnpm test
+
+  browser-smoke:
+    name: browser smoke (${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [edge, firefox]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - if: matrix.browser == 'edge'
+        run: |
+          pnpm exec playwright install --with-deps msedge
+          pnpm build:edge
+          pnpm exec playwright test --project=edge
+      - if: matrix.browser == 'firefox'
+        id: firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: latest
+      # Selenium Manager locates the matching geckodriver in the Firefox smoke job.
+      - if: matrix.browser == 'firefox'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: matrix.browser == 'firefox'
+        env:
+          FIREFOX_BINARY: ${{ steps.firefox.outputs.firefox-path }}
+        run: |
+          python -m pip install selenium==4.27.1
+          pnpm zip:firefox
+          python e2e/firefox_smoke.py .output/*-firefox.zip
 
   relay:
     name: relay (translation accel node)
@@ -87,26 +129,30 @@ jobs:
           # to the GHCR `latest` tag, which does not exist until first release.
           RELAY_IMAGE: omni-relay:ci
         run: |
+          export REDIS_PASSWORD_FILE_ON_HOST="$RUNNER_TEMP/relay-redis-password"
+          openssl rand -hex 32 > "$REDIS_PASSWORD_FILE_ON_HOST"
+          chmod 0444 "$REDIS_PASSWORD_FILE_ON_HOST"
+          export PRIVATE_CACHE_TOKEN="$(openssl rand -hex 32)"
+          trap 'docker compose down' EXIT
           docker compose up -d redis relay
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/healthz | grep -q '"redis":"ok"'; then
+            if curl -fsS http://127.0.0.1:3000/healthz >/dev/null; then
               echo "relay healthy"
+              curl -fsS http://127.0.0.1:3000/v2/cache/catalog | jq -e '.digests == []'
+              status=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:3000/v1/cache/lookup -H 'content-type: application/json' -d '{"items":[]}')
+              test "$status" = 401 || test "$status" = 404
               curl -fsS -X POST http://127.0.0.1:3000/v1/cache/commit \
-                -H 'content-type: application/json' \
-                -d '{"items":[{"id":"smoke","text":"smoke test","targetLang":"zh","translatedText":"冒烟"}]}'
-              echo
+                -H "Authorization: Bearer $PRIVATE_CACHE_TOKEN" -H 'content-type: application/json' \
+                -d '{"items":[{"id":"smoke","text":"smoke test","targetLang":"zh","translatedText":"冒烟"}]}' | jq -e '.accepted == 1'
               curl -fsS -X POST http://127.0.0.1:3000/v1/cache/lookup \
-                -H 'content-type: application/json' \
-                -d '{"items":[{"id":"smoke","text":"smoke test","targetLang":"zh"}]}'
-              echo
-              docker compose down
+                -H "Authorization: Bearer $PRIVATE_CACHE_TOKEN" -H 'content-type: application/json' \
+                -d '{"items":[{"id":"smoke","text":"smoke test","targetLang":"zh"}]}' | jq -e '.hits[0].translatedText == "冒烟"'
               exit 0
             fi
             sleep 2
           done
           echo "relay did not become healthy"
           docker compose logs
-          docker compose down
           exit 1
 
   e2e:

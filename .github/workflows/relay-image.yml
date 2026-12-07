@@ -66,20 +66,40 @@ jobs:
             type=semver,pattern={{raw}}
             type=raw,value=${{ github.event.release.tag_name || inputs.tag }}
 
-      - name: Build, tag and push
-        id: push
+      - name: Resolve source revision
+        id: revision
+        run: git rev-parse --verify HEAD | awk '{print "sha=" $1}' >> "$GITHUB_OUTPUT"
+
+      - name: Build candidate for scanning
         uses: docker/build-push-action@v6
         with:
           context: .
           file: services/relay/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: |
-            ${{ steps.meta.outputs.labels }}
-            org.opencontainers.image.revision=${{ github.event.release.target_commitish || github.sha }}
-            org.opencontainers.image.created=${{ github.event.release.published_at }}
+          load: true
+          tags: omni-relay:scan
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VCS_REF=${{ github.event.release.target_commitish || github.sha }}
+            VCS_REF=${{ steps.revision.outputs.sha }}
             BUILD_DATE=${{ github.event.release.published_at || github.run_started_at }}
           cache-from: type=gha,scope=relay
-          cache-to: type=gha,mode=max,scope=relay
+          cache-to: type=gha,scope=relay,mode=max
+
+      - name: Check runtime user and scan image
+        run: |
+          test "$(docker image inspect --format '{{.Config.User}}' omni-relay:scan)" = '1000:1000'
+          docker save --output "$RUNNER_TEMP/relay-image.tar" omni-relay:scan
+          docker run --rm \
+            --mount "type=bind,source=$RUNNER_TEMP/relay-image.tar,target=/image.tar,readonly" \
+            aquasec/trivy:0.69.3 image --input /image.tar --scanners vuln \
+            --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1
+
+      - name: Tag and push the scanned image
+        env:
+          RELAY_IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              docker tag omni-relay:scan "$tag"
+              docker push "$tag"
+            fi
+          done <<< "$RELAY_IMAGE_TAGS"

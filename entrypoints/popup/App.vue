@@ -10,8 +10,13 @@
 // 横幅内提供重试(保留原文与当前临时目标语言);译文可复制并给出短暂已复制反馈。
 // 错误横幅渲染在译文区内,不推动主操作按钮位置。
 // 状态机来自 shared/popup-workbench.ts;不持久化输入文本、译文或历史。
-import { ref, reactive, computed, onMounted, onUnmounted, nextTick } from 'vue';
+import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue';
 import SourceConfigPanel from '@/shared/ui/SourceConfigPanel.vue';
+import UiLanguageSettings from '@/shared/ui/UiLanguageSettings.vue';
+import { configMessages } from '@/shared/i18n/config';
+import { popupMessages } from '@/shared/i18n/popup';
+import { provideUiLanguage } from '@/shared/i18n/vue';
+import { localizeRecipient } from '@/shared/recipient-label';
 import Button from '@/shared/ui/components/button/Button.vue';
 import ScrollArea from '@/shared/ui/components/scroll-area/ScrollArea.vue';
 import LanguageSelect from '@/shared/ui/components/language-select/LanguageSelect.vue';
@@ -31,6 +36,23 @@ import {
   reduceWorkbench,
 } from '@/shared/popup-workbench';
 
+const { locale } = provideUiLanguage();
+const copy = computed(() => popupMessages[locale.value]);
+watch(locale, (value) => { document.documentElement.lang = value; }, { immediate: true });
+
+const recipient = ref('');
+let recipientRevision = 0;
+async function refreshRecipient() {
+  const revision = ++recipientRevision;
+  recipient.value = '';
+  try {
+    const result = await browser.runtime.sendMessage({ type: 'get-recipient' });
+    if (revision === recipientRevision && typeof result === 'string') recipient.value = result;
+  } catch { /* 留在未就绪状态，用户可以重新打开设置。 */ }
+}
+function onStorageChanged(_changes: unknown, area: string) {
+  if (area === 'local') void refreshRecipient();
+}
 const state = reactive(createWorkbenchState());
 const view = ref<'translator' | 'settings'>('translator');
 // 临时目标语言（BCP 47 代码，#78）：仅当前文本翻译会话生效，不写入存储；
@@ -49,15 +71,18 @@ const languageSelect = ref<InstanceType<typeof LanguageSelect> | null>(null);
 const charCount = computed(() => countWorkbenchCharacters(state.sourceText));
 const isStreaming = computed(() => state.outputPhase === 'streaming');
 const canTranslate = computed(
-  () => state.inputPhase === 'ready' && state.outputPhase !== 'streaming',
+  () => !!recipient.value && state.inputPhase === 'ready' && state.outputPhase !== 'streaming',
 );
 
-// 错误横幅文案:有 errorType 时按 errorFeedback 差异化展示;否则展示原始错误信息
-const errorBanner = computed(() =>
-  state.errorType
-    ? errorFeedback(state.errorType)
-    : { main: state.errorMessage, guidance: '' },
-);
+// 保留分类错误的操作指引。无分类时回退到当前语言的提示。
+const errorBanner = computed(() => {
+  if (state.errorType) return errorFeedback(state.errorType, locale.value);
+  if (state.errorMessage === popupMessages['zh-CN'].disconnected) {
+    return { main: copy.value.disconnected, guidance: '' };
+  }
+  const detail = locale.value === 'zh-CN' ? state.errorMessage : '';
+  return { main: detail || copy.value.failed, guidance: '' };
+});
 
 // 只要已有完整或部分译文，生成中、停止后或失败时都允许复制。
 const canCopyTranslation = computed(() => state.translatedText.length > 0);
@@ -83,13 +108,17 @@ function onTargetLangChange(code: string) {
   targetLangCode.value = code;
 }
 
+watch(targetLangCode, () => dispatch({ type: 'target-changed' }), { flush: 'sync' });
+
 onMounted(async () => {
-  await initTargetLang();
+  browser.storage?.onChanged?.addListener(onStorageChanged);
+  await Promise.all([initTargetLang(), refreshRecipient()]);
   await nextTick();
   sourceArea.value?.focus();
 });
 
 onUnmounted(() => {
+  browser.storage?.onChanged?.removeListener(onStorageChanged);
   // popup 关闭时断开进行中的流式 port(后台经 onDisconnect 感知,不再写消息)
   activeSession?.stop();
   activeSession = null;
@@ -143,6 +172,7 @@ async function translate(skipLookup = false) {
       type: 'request',
       text,
       targetLang: lang,
+      recipient: recipient.value,
       ...(skipLookup ? { accel: { skipLookup: true } } : {}),
     },
     {
@@ -157,7 +187,7 @@ async function translate(skipLookup = false) {
         activeSession = null;
         dispatch({
           type: 'stream-error',
-          message: result.error ?? '翻译失败,请重试',
+          message: result.error ?? popupMessages['zh-CN'].failed,
           errorType: result.errorType,
         });
       },
@@ -168,7 +198,7 @@ async function translate(skipLookup = false) {
         if (state.translatedText) {
           dispatch({ type: 'stream-stop' });
         } else {
-          dispatch({ type: 'stream-error', message: '翻译连接中断,请重试' });
+          dispatch({ type: 'stream-error', message: popupMessages['zh-CN'].disconnected });
         }
       },
     },
@@ -228,6 +258,7 @@ async function backToTranslator() {
   if (!hasUserSwitchedTargetLang.value) {
     await initTargetLang();
   }
+  await refreshRecipient();
   view.value = 'translator';
   void nextTick().then(() => sourceArea.value?.focus());
 }
@@ -245,7 +276,7 @@ function handleAddProvider() {
   <div
     class="popup-shell"
     role="dialog"
-    :aria-label="view === 'translator' ? 'Omni AI Translator 文本翻译' : 'Omni AI Translator 设置'"
+    :aria-label="view === 'translator' ? copy.textTranslationTitle : configMessages[locale].settingsTitle"
   >
     <!-- 统一 header -->
     <header class="popup-header">
@@ -254,12 +285,12 @@ function handleAddProvider() {
           variant="ghost"
           size="icon"
           class="popup-header-button -ml-1"
-          aria-label="返回文本翻译"
+          :aria-label="copy.backToTranslation"
           @click="backToTranslator"
         >
           ←
         </Button>
-        <span>设置</span>
+        <span>{{ copy.settings }}</span>
       </template>
       <template v-else>
         <img
@@ -273,7 +304,7 @@ function handleAddProvider() {
           variant="ghost"
           size="icon"
           class="popup-header-button -mr-1"
-          aria-label="设置"
+          :aria-label="copy.settings"
           @click="openSettings"
         >
           ⚙
@@ -285,10 +316,10 @@ function handleAddProvider() {
     <main
       v-if="view === 'translator'"
       class="translator-body"
-      aria-label="文本翻译"
+      :aria-label="copy.textTranslation"
     >
       <div class="translator-toolbar">
-        <span class="source-mode">自动识别</span>
+        <span class="source-mode">{{ copy.autoDetect }}</span>
         <span
           class="flow-arrow"
           aria-hidden="true"
@@ -299,19 +330,25 @@ function handleAddProvider() {
           :model-value="targetLangCode"
           :disabled="isStreaming"
           variant="workbench"
-          label="目标语言"
-          aria-label="目标语言"
+          :label="copy.targetLanguage"
+          :aria-label="copy.targetLanguage"
           @update:model-value="onTargetLangChange"
         />
       </div>
 
+      <p
+        class="recipient-note"
+        role="status"
+      >
+        {{ recipient ? copy.recipient(localizeRecipient(recipient, locale)) : copy.checkingRecipient }}
+      </p>
       <section
         class="text-pane source-pane"
         :class="state.inputPhase === 'overlimit' ? 'is-overlimit' : ''"
-        aria-label="原文"
+        :aria-label="copy.sourceText"
       >
         <div class="pane-heading">
-          <label for="popup-source-text">原文</label>
+          <label for="popup-source-text">{{ copy.sourceText }}</label>
           <span
             class="character-count"
           >
@@ -323,8 +360,8 @@ function handleAddProvider() {
           ref="sourceArea"
           :value="state.sourceText"
           :disabled="isStreaming"
-          placeholder="输入或粘贴要翻译的文本"
-          aria-label="原文输入区"
+          :placeholder="copy.sourcePlaceholder"
+          :aria-label="copy.sourceInput"
           @input="onSourceInput"
           @keydown="onSourceKeydown"
         />
@@ -332,8 +369,8 @@ function handleAddProvider() {
           v-if="state.sourceText"
           type="button"
           class="pane-icon-button clear-source-button"
-          aria-label="清空原文"
-          title="清空原文"
+          :aria-label="copy.clearSource"
+          :title="copy.clearSource"
           :disabled="isStreaming"
           @click="clearSource"
         >
@@ -343,7 +380,7 @@ function handleAddProvider() {
           v-if="state.inputPhase === 'overlimit'"
           class="overlimit-message"
           role="alert"
-        >超出 {{ charCount - WORKBENCH_MAX_LENGTH }} 字</span>
+        >{{ copy.overLimit(charCount - WORKBENCH_MAX_LENGTH) }}</span>
       </section>
 
       <!-- 主操作按钮:位置固定在原文区与译文区之间,不随状态跳动;
@@ -355,7 +392,7 @@ function handleAddProvider() {
         @click="stop"
       >
         <span aria-hidden="true">■</span>
-        <span>停止</span>
+        <span>{{ copy.stop }}</span>
       </button>
       <button
         v-else
@@ -364,42 +401,42 @@ function handleAddProvider() {
         :disabled="!canTranslate"
         @click="onTranslateClick"
       >
-        <span>翻译</span>
+        <span>{{ copy.translate }}</span>
         <kbd>⌘ ↵</kbd>
       </button>
 
       <section
         class="text-pane result-pane"
         :class="state.outputPhase === 'error' ? 'has-error' : ''"
-        aria-label="译文"
+        :aria-label="copy.translation"
       >
         <div class="pane-heading">
           <div class="result-heading-group">
-            <span>译文</span>
+            <span>{{ copy.translation }}</span>
             <span
               v-if="state.outputPhase === 'success'"
               class="status-badge status-badge--success"
-            >已完成</span>
+            >{{ copy.complete }}</span>
             <span
               v-else-if="isStreaming"
               class="status-badge status-badge--info"
-            >翻译中</span>
+            >{{ copy.translating }}</span>
             <span
               v-else-if="state.outputPhase === 'stopped'"
               class="status-badge status-badge--warning"
-            >已停止</span>
+            >{{ copy.stopped }}</span>
             <span
               v-else-if="state.outputPhase === 'error'"
               class="status-badge status-badge--destructive"
-            >未完成</span>
+            >{{ copy.incomplete }}</span>
           </div>
           <button
             v-if="canCopyTranslation"
             type="button"
             class="pane-icon-button"
             :class="copied ? 'is-copied' : ''"
-            :aria-label="copied ? '已复制 ✓' : '复制'"
-            :title="copied ? '已复制' : '复制译文'"
+            :aria-label="copied ? `${copy.copied} ✓` : copy.copy"
+            :title="copied ? copy.copied : copy.copyTranslation"
             @click="copyTranslation"
           >
             {{ copied ? '✓' : '⧉' }}
@@ -422,13 +459,13 @@ function handleAddProvider() {
             v-else-if="isStreaming"
             class="empty-result"
           >
-            正在翻译…
+            {{ copy.pendingTranslation }}
           </div>
           <div
             v-else
             class="empty-result"
           >
-            暂无译文
+            {{ copy.emptyTranslation }}
           </div>
         </ScrollArea>
         <!-- 错误横幅(#80):位于结果 pane 内部，不推动主操作按钮。 -->
@@ -447,14 +484,14 @@ function handleAddProvider() {
               type="button"
               @click="changeLanguage"
             >
-              更换语言
+              {{ copy.changeLanguage }}
             </button>
             <button
               v-else
               type="button"
               @click="handleErrorAction"
             >
-              {{ state.errorType === 'no-config' ? '打开设置' : '重试' }}
+              {{ state.errorType === 'no-config' ? copy.openSettings : copy.retry }}
             </button>
           </span>
         </div>
@@ -464,6 +501,7 @@ function handleAddProvider() {
     <!-- 翻译源配置(保留现有能力) -->
     <template v-else>
       <ScrollArea class="flex-1 px-4 py-3">
+        <UiLanguageSettings />
         <SourceConfigPanel
           ref="settingsPanel"
           variant="popup"
@@ -476,7 +514,7 @@ function handleAddProvider() {
           class="flex-1"
           @click="handleAddProvider"
         >
-          + 添加提供方
+          {{ copy.addProvider }}
         </Button>
         <Button
           variant="link"
@@ -484,7 +522,7 @@ function handleAddProvider() {
           class="px-0 text-xs"
           @click="openOptions"
         >
-          打开全部设置 →
+          {{ copy.openAllSettings }}
         </Button>
       </footer>
     </template>

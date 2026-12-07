@@ -104,6 +104,20 @@ describe('resolveInitialTargetLang — 会话初始值解析', () => {
     expect(resolveInitialTargetLang('', 'pt-BR').code).toBe('pt');
   });
 
+  it.each([
+    [' 日本語 ', 'fr-FR', 'ja'],
+    ['简体中文', 'de-DE', 'zh-CN'],
+    ['中文', 'pt-BR', 'zh-CN'],
+    ['繁體中文', 'it-IT', 'zh-TW'],
+    ['', 'zh-HK', 'zh-TW'],
+    ['', 'zh-Hant-HK', 'zh-TW'],
+    ['', 'zh-Hans-HK', 'zh-CN'],
+    ['', 'zh-SG', 'zh-CN'],
+    ['', 'zh', 'zh-CN'],
+  ])('legacy preference=%s browser=%s → %s', (setting, browserLang, expected) => {
+    expect(resolveInitialTargetLang(setting, browserLang).code).toBe(expected);
+  });
+
   it('浏览器语言未收录 → 回退 English', () => {
     expect(resolveInitialTargetLang('', 'xx-XX').code).toBe('en');
     expect(resolveInitialTargetLang('', '').code).toBe('en');

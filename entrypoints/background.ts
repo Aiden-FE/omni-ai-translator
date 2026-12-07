@@ -3,8 +3,12 @@
 // 注意：SW 会被回收，状态不依赖内存，配置走 storage。
 // 本文件不含源类型 if-else 分支，所有源类型路由由适配层（shared/translator）处理。
 
-import { getProviders, getSettings } from '@/shared/storage';
+import { overlayCopy } from '@/shared/i18n/overlays';
+import { getUiLocale, watchUiLocale } from '@/shared/i18n/preference';
+import { applyConfigMutation, describeRecipient, getRecipientDescription, getProviders, getSettings } from '@/shared/storage';
 import {
+  captureTranslationTarget,
+  capabilitiesForTarget,
   translateWithAdapter,
   translateWithAdapterStream,
   translateBatchWithAdapterStream,
@@ -13,6 +17,8 @@ import {
   getTranslationCapabilities,
   setActiveSource,
 } from '@/shared/translator';
+import { createFullpageSessions } from '@/shared/fullpage/background-sessions';
+import { resolveInitialTargetLang } from '@/shared/language-catalog';
 import { isValidBatchTranslateChunks } from '@/shared/fullpage/batch-packer';
 import { createPortSession, type PortLike } from '@/shared/transport/port-session';
 import type {
@@ -53,6 +59,8 @@ function asPortLike(port: unknown): PortLike {
 }
 
 export default defineBackground(() => {
+  const sessions = createFullpageSessions(browser.storage.session);
+  browser.tabs.onRemoved.addListener((tabId) => { void sessions.forget(tabId); });
   // 右键菜单「全文翻译」点击事件（v0.4.0 入口）。
   // MV3 约束：onClicked 监听必须顶层同步注册——SW 被菜单点击事件唤醒时，
   // 只有顶层同步注册能保证监听器在事件分发前已绑定；放进异步回调会丢事件。
@@ -68,51 +76,70 @@ export default defineBackground(() => {
     // 空值守卫：devtools 等上下文下 tab / tab.id 可能缺失
     const tabId = tab?.id;
     if (tabId === undefined) return;
-    // capability 随命令携带：background 本就持有 storage，编排器无需再单独 IPC 查询一次。
-    // 查询失败不阻断翻译——capabilities 缺省时编排器回退自行查询。
     const command: BackgroundCommand = { type: 'fullpage-translate', mode };
-    void getTranslationCapabilities()
-      .then((capabilities) => {
-        command.capabilities = capabilities;
-      })
-      .catch(() => {
-        /* 忽略：缺省时编排器回退自行查询 */
-      })
-      .finally(() => {
-        // 经 tabs.sendMessage 下发给目标页 content script（t5 以 runtime.onMessage 消费）；
-        // 接收端可能不存在（如 content script 未注入的页面），消化 reject 避免 SW 未处理 rejection
-        browser.tabs.sendMessage(tabId, command).catch(() => {
-          /* 无接收端，忽略 */
-        });
-      });
+    void browser.tabs.sendMessage(tabId, command).catch(() => { /* protected tab */ });
   });
 
-  // 菜单创建必须放在 onInstalled 内：仅安装/更新时执行一次，SW 重启不重复创建，
-  // 否则 contextMenus.create 会因 duplicate id 报错。父项「全文翻译」+ 两个子项，contexts: ['page']。
-  browser.runtime.onInstalled.addListener(() => {
-    browser.contextMenus.create({
-      id: 'fullpage',
-      title: '全文翻译',
-      contexts: ['page'],
-    });
-    browser.contextMenus.create({
-      id: 'fullpage-replace',
-      parentId: 'fullpage',
-      title: '翻译此页（替换）',
-      contexts: ['page'],
-    });
-    browser.contextMenus.create({
-      id: 'fullpage-bilingual',
-      parentId: 'fullpage',
-      title: '翻译此页（双语对照）',
-      contexts: ['page'],
-    });
-  });
+  // Register the install and click listeners synchronously for MV3 worker startup.
+  // Serializing title updates keeps the last language preference authoritative.
+  let menuUpdate = Promise.resolve();
+  function refreshMenu(recreate = false): void {
+    menuUpdate = menuUpdate.then(async () => {
+      const { menu } = overlayCopy[await getUiLocale().catch(() => 'zh-CN' as const)];
+      const items = [
+        { id: 'fullpage', title: menu.root },
+        { id: 'fullpage-replace', parentId: 'fullpage', title: menu.replace },
+        { id: 'fullpage-bilingual', parentId: 'fullpage', title: menu.bilingual },
+      ];
+      if (recreate) {
+        await browser.contextMenus.removeAll();
+        for (const item of items) browser.contextMenus.create({ ...item, contexts: ['page'] });
+      } else {
+        for (const { id, title } of items) {
+          try {
+            await browser.contextMenus.update(id, { title });
+          } catch {
+            // Installation creates the menu if the worker starts before it exists.
+          }
+        }
+      }
+    }).catch(() => undefined);
+  }
+  browser.runtime.onInstalled.addListener(() => refreshMenu(true));
+  watchUiLocale(() => refreshMenu());
+  refreshMenu();
 
-  browser.runtime.onMessage.addListener(async (message: Message) => {
+  browser.runtime.onMessage.addListener(async (message: Message, sender) => {
     try {
       switch (message.type) {
+        case 'mutate-config': {
+          const url = sender.url?.split(/[?#]/, 1)[0];
+          if (url !== browser.runtime.getURL('/popup.html') && url !== browser.runtime.getURL('/options.html')) {
+            const { background } = overlayCopy[await getUiLocale()];
+            throw new Error(background.settingsPageRequired);
+          }
+          await applyConfigMutation(message.payload);
+          return { ok: true };
+        }
+        case 'get-recipient': return await getRecipientDescription();
+        case 'start-fullpage-session': {
+          const tabId = sender.tab?.id;
+          if (tabId === undefined) {
+            const { background } = overlayCopy[await getUiLocale()];
+            throw new Error(background.fullpageTabRequired);
+          }
+          const target = await captureTranslationTarget();
+          return await sessions.open(tabId, target, {
+            ...capabilitiesForTarget(target),
+            targetLang: resolveInitialTargetLang(target.settings.defaultTargetLang, navigator.language).code,
+            recipient: describeRecipient(target.settings, target.config, true),
+          });
+        }
         case 'translate': {
+          if (message.sessionId !== undefined) {
+            const { target, handle } = await sessions.require(sender.tab?.id, message.sessionId);
+            return await translateWithAdapter({ ...message.payload, targetLang: handle.targetLang }, undefined, target);
+          }
           return await translateWithAdapter(message.payload);
         }
         case 'test-provider': {
@@ -135,7 +162,7 @@ export default defineBackground(() => {
           return { ok: true };
         }
         default:
-          return { error: 'unknown message type' };
+          return { error: overlayCopy[await getUiLocale()].background.unknownMessage };
       }
     } catch (err) {
       return { error: err instanceof Error ? err.message : String(err) };
@@ -152,17 +179,19 @@ export default defineBackground(() => {
           return;
         }
         requestAccepted = true;
-        const { requestId, targetLang, chunks } = msg;
+        const { requestId, chunks } = msg;
 
-        translateBatchWithAdapterStream(
-          { targetLang, chunks },
+        sessions.require(port.sender?.tab?.id, msg.sessionId).then(({ target, handle }) => translateBatchWithAdapterStream(
+          { targetLang: handle.targetLang, chunks },
           (chunk) => {
             const message: BatchStreamPortMessage = { type: 'chunk', requestId, chunk };
             if (!session.send(message)) {
               throw new Error('Batch translation port disconnected');
             }
           },
-        )
+          target,
+          session.signal,
+        ))
           .then(
             (result) => {
               const message: BatchStreamPortMessage = result.error
@@ -207,6 +236,7 @@ export default defineBackground(() => {
         session.signal,
         // popup「重试」传 skipLookup：绕过可能过期的缓存条目，翻译后覆盖（ADR-0002）
         request.accel,
+        request.recipient,
       )
         .then(
           (result) => {

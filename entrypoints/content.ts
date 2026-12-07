@@ -12,6 +12,10 @@ import '@/assets/content.css';
 // content.css 以字符串注入浮层 iframe 文档(见 showPanel),不依赖宿主文档全局 CSS 穿透进 iframe。
 import contentStyle from '@/assets/content.css?inline';
 import { getTargetLang } from '@/shared/target-lang';
+import type { UiLocale } from '@/shared/i18n/locale';
+import { overlayCopy } from '@/shared/i18n/overlays';
+import { getUiLocale, watchUiLocale } from '@/shared/i18n/preference';
+import { localizeRecipient } from '@/shared/recipient-label';
 import type { TranslateResult } from '@/shared/types';
 import { errorFeedback } from '@/shared/translator/error';
 import { renderMarkdown } from '@/shared/render/markdown';
@@ -19,18 +23,65 @@ import { createStreamPortSession, type StreamPortLike } from '@/shared/transport
 
 export default defineContentScript({
   matches: ['<all_urls>'],
-  main() {
-    let trigger: HTMLDivElement | null = null;
+  main(ctx) {
+    let trigger: HTMLButtonElement | null = null;
     // 浮层 iframe(宿主 DOM 中的容器元素)与其内部文档根(panelRoot,挂 .llm-translator-panel)
     let panelFrame: HTMLIFrameElement | null = null;
     let panelRoot: HTMLDivElement | null = null;
     let selectedText = '';
 
-    function clearAll() {
+    let activeStream: ReturnType<typeof createStreamPortSession> | null = null;
+    let returnFocus: HTMLElement | null = null;
+    let returnRange: Range | null = null;
+    let confirmedRecipient = '';
+    let selectionGeneration = 0;
+    let uiLocale: UiLocale = 'zh-CN';
+    let localeRevision = 0;
+    let refreshPanelCopy: (() => void) | null = null;
+
+    function refreshTriggerCopy(): void {
+      if (!trigger) return;
+      const copy = overlayCopy[uiLocale].selection;
+      trigger.lang = uiLocale;
+      trigger.textContent = copy.shortLabel;
+      trigger.title = copy.label;
+      trigger.setAttribute('aria-label', copy.label);
+    }
+
+    async function refreshLocale(): Promise<void> {
+      const revision = ++localeRevision;
+      const locale = await getUiLocale();
+      if (revision !== localeRevision || ctx.isInvalid) return;
+      uiLocale = locale;
+      refreshTriggerCopy();
+      if (panelFrame) panelFrame.title = overlayCopy[uiLocale].selection.resultTitle;
+      if (panelRoot) panelRoot.ownerDocument.documentElement.lang = uiLocale;
+      refreshPanelCopy?.();
+      syncPanelSize();
+    }
+    const updateLocale = () => { void refreshLocale().catch(() => undefined); };
+    ctx.onInvalidated(watchUiLocale(updateLocale));
+    updateLocale();
+
+    function clearAll(restoreFocus = false) {
+      selectionGeneration++;
+      activeStream?.stop();
+      activeStream = null;
+      if (restoreFocus) {
+        returnFocus?.focus({ preventScroll: true });
+        if (returnRange?.commonAncestorContainer.isConnected) {
+          const selection = window.getSelection();
+          selection?.removeAllRanges();
+          selection?.addRange(returnRange);
+        }
+      }
+      returnFocus = null;
+      returnRange = null;
       trigger?.remove();
       panelFrame?.remove();
       panelFrame = null;
       panelRoot = null;
+      refreshPanelCopy = null;
       trigger = null;
       selectedText = '';
     }
@@ -42,11 +93,11 @@ export default defineContentScript({
       panelFrame.style.height = `${panelRoot.offsetHeight}px`;
     }
 
-    function showPanel(content: string, x: number, y: number) {
+    function showPanel(key: 'loading' | 'recipientUnavailable', x: number, y: number) {
       // iframe 作为浮层容器挂在宿主 body;position:absolute 锚定文档原点,内部 panelRoot 沿用 pageX/pageY 定位
       panelFrame = document.createElement('iframe');
       panelFrame.className = 'llm-translator-panel-frame';
-      panelFrame.title = 'LLM 翻译结果';
+      panelFrame.title = overlayCopy[uiLocale].selection.resultTitle;
       panelFrame.style.left = `${x}px`;
       panelFrame.style.top = `${y}px`;
       document.body.appendChild(panelFrame);
@@ -68,14 +119,22 @@ export default defineContentScript({
           '</style></head><body></body></html>',
       );
       doc.close();
+      doc.documentElement.lang = uiLocale;
+      doc.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') { event.preventDefault(); clearAll(true); }
+      });
 
       // panelRoot 挂 .llm-translator-panel;width:max-content 让宽度由内容决定(见 content.css),不依赖 iframe 宽度,打破塌陷循环
       panelRoot = doc.createElement('div');
       panelRoot.className = 'llm-translator-panel';
       panelRoot.setAttribute('role', 'status');
       panelRoot.setAttribute('aria-live', 'polite');
-      panelRoot.textContent = content;
+      panelRoot.tabIndex = -1;
+      const root = panelRoot;
+      refreshPanelCopy = () => { root.textContent = overlayCopy[uiLocale].selection[key]; };
+      refreshPanelCopy();
       doc.body.appendChild(panelRoot);
+      panelRoot.focus({ preventScroll: true });
 
       // 初始同步 iframe 宽高到 panelRoot 尺寸;后续内容变更由 doTranslate 内 syncSize 显式同步(确定性,不依赖 RO 跨 realm 时序)
       syncPanelSize();
@@ -84,31 +143,49 @@ export default defineContentScript({
     /** 在浮层内渲染错误反馈（主行 + 引导次要行）。元素须在 iframe 文档内创建,沿用 panelRoot 所属文档。 */
     function renderError(targetPanel: HTMLDivElement, result: TranslateResult) {
       const doc = targetPanel.ownerDocument;
-      if (result.errorType) {
-        const { main, guidance } = errorFeedback(result.errorType);
-        const mainDiv = doc.createElement('div');
-        mainDiv.className = 'llm-translator-error-main';
-        mainDiv.textContent = `❌ ${main}`;
-        targetPanel.appendChild(mainDiv);
-        if (guidance) {
-          const hintDiv = doc.createElement('div');
-          hintDiv.className = 'llm-translator-error-hint';
-          hintDiv.textContent = guidance;
-          targetPanel.appendChild(hintDiv);
-        }
-      } else {
-        // 回退：无 errorType 时沿用旧逻辑
-        const errorDiv = doc.createElement('div');
-        errorDiv.className = 'llm-translator-error-main';
-        errorDiv.textContent = `❌ ${result.error}`;
-        targetPanel.appendChild(errorDiv);
-      }
+      const mainDiv = doc.createElement('div');
+      mainDiv.className = 'llm-translator-error-main';
+      const hintDiv = doc.createElement('div');
+      hintDiv.className = 'llm-translator-error-hint';
+      targetPanel.append(mainDiv, hintDiv);
+      refreshPanelCopy = () => {
+        const feedback = result.errorType ? errorFeedback(result.errorType, uiLocale) : undefined;
+        const message = (uiLocale === 'zh-CN' ? result.error : undefined) || overlayCopy[uiLocale].selection.genericError;
+        mainDiv.textContent = `❌ ${feedback?.main ?? message}`;
+        hintDiv.textContent = feedback?.guidance ?? '';
+        hintDiv.hidden = !feedback?.guidance;
+      };
+      refreshPanelCopy();
     }
 
     async function doTranslate(x: number, y: number) {
+      const generation = selectionGeneration;
+      const text = selectedText;
+      if (!trigger || trigger.disabled) return;
+      trigger.disabled = true;
+      let recipient: unknown;
+      let targetLang: string;
+      try {
+        [recipient, targetLang] = await Promise.all([
+          browser.runtime.sendMessage({ type: 'get-recipient' }), getTargetLang(),
+        ]);
+        if (typeof recipient !== 'string' || !recipient) throw new Error(overlayCopy[uiLocale].selection.recipientUnavailable);
+      } catch {
+        if (generation === selectionGeneration) {
+          clearAll(true);
+          showPanel('recipientUnavailable', x, y);
+        }
+        return;
+      }
+      if (generation !== selectionGeneration) return;
+      if (recipient !== confirmedRecipient) {
+        const displayedRecipient = localizeRecipient(recipient, uiLocale);
+        if (!window.confirm(overlayCopy[uiLocale].selection.confirmRecipient(displayedRecipient))) { clearAll(true); return; }
+        confirmedRecipient = recipient;
+      }
       trigger?.remove();
       trigger = null;
-      showPanel('翻译中…', x, y);
+      showPanel('loading', x, y);
       // 捕获当前浮层引用,防止后续 clearAll/new doTranslate 改变 module-level 引用后旧 port 回调误操作
       const currentRoot = panelRoot;
       const currentDoc = panelFrame?.contentDocument ?? null;
@@ -120,7 +197,7 @@ export default defineContentScript({
           currentFrame.style.height = `${currentRoot.offsetHeight}px`;
         }
       };
-      const targetLang = await getTargetLang();
+
 
       let translatedText = '';
       let pendingDelta = '';
@@ -135,6 +212,7 @@ export default defineContentScript({
       function initStreamingUI() {
         if (!currentRoot || !currentDoc || firstChunkReceived) return;
         firstChunkReceived = true;
+        refreshPanelCopy = null;
         currentRoot.textContent = '';
 
         textContainer = currentDoc.createElement('span');
@@ -195,9 +273,9 @@ export default defineContentScript({
 
       // port 生命周期（chunk/done/error 分发、终态后回调失效、异常断开归因）
       // 由 StreamPortSession 承担；此处只注入浮层渲染行为。
-      createStreamPortSession(
+      activeStream = createStreamPortSession(
         browser.runtime.connect({ name: 'translate-stream' }) as unknown as StreamPortLike,
-        { type: 'request', text: selectedText, targetLang },
+        { type: 'request', text, targetLang, recipient },
         {
           onChunk(deltaText) {
             initStreamingUI();
@@ -205,6 +283,7 @@ export default defineContentScript({
             scheduleFlush();
           },
           onDone(result) {
+            refreshPanelCopy = null;
             cancelRaf();
             // 最终刷出
             if (pendingDelta) {
@@ -240,7 +319,6 @@ export default defineContentScript({
             // SW 回收等异常路径 → 归入 network 错误
             renderFailure({
               translatedText: '',
-              error: '翻译连接中断',
               errorType: 'network',
             });
           },
@@ -249,26 +327,22 @@ export default defineContentScript({
     }
 
     // 划词后显示触发按钮
-    document.addEventListener('mouseup', (e: MouseEvent) => {
-      // 点击发生在已有 trigger/panel 上时不重建,避免误清除
-      // (浮层在 iframe 内,宿主事件不穿透 iframe;此判断仅覆盖点中 iframe 元素本身的少见情形)
-      const target = e.target as Node;
-      if ((trigger && trigger.contains(target)) || (panelFrame && panelFrame.contains(target))) {
-        return;
-      }
+    function showTrigger(x: number, y: number) {
       const selection = window.getSelection();
       const text = selection?.toString().trim() ?? '';
       clearAll();
       if (!text || text.length > 5000) return;
       selectedText = text;
 
-      trigger = document.createElement('div');
+      returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      returnRange = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+      trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.setAttribute('data-llm-translator', '');
       trigger.className = 'llm-translator-trigger';
-      trigger.textContent = '译';
-      trigger.title = '翻译选中文本';
-      trigger.setAttribute('aria-label', '翻译选中文本');
-      trigger.style.left = `${e.pageX + 8}px`;
-      trigger.style.top = `${e.pageY + 8}px`;
+      refreshTriggerCopy();
+      trigger.style.left = `${x + 8}px`;
+      trigger.style.top = `${y + 8}px`;
       // 阻止 mousedown/mouseup 冒泡,防止 document 监听器误触发重建或清除
       trigger.addEventListener('mousedown', (ev) => {
         ev.preventDefault();
@@ -285,6 +359,25 @@ export default defineContentScript({
         void doTranslate(x, y);
       });
       document.body.appendChild(trigger);
+    }
+
+    document.addEventListener('mouseup', (event) => {
+      if (trigger?.contains(event.target as Node) || event.target === panelFrame) return;
+      showTrigger(event.pageX, event.pageY);
+    });
+    document.addEventListener('keyup', (event) => {
+      if (event.key !== 'Shift' || !window.getSelection()?.toString().trim()) return;
+      const selection = window.getSelection();
+      if (!selection?.rangeCount) return;
+      const rect = selection.getRangeAt(0).getBoundingClientRect();
+      showTrigger(rect.right + window.scrollX, rect.bottom + window.scrollY);
+      trigger?.focus({ preventScroll: true });
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && (trigger || panelFrame)) {
+        event.preventDefault();
+        clearAll(true);
+      }
     });
 
     // 点击空白处清除(浮层在 iframe 内,iframe 捕获其区域内事件,宿主 mousedown 仅在点宿主空白时触发)

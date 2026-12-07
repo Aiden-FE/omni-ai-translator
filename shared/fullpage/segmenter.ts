@@ -79,7 +79,9 @@ const INLINE_TAGS = new Set([
 
 /** 判断元素是否带 data-llm-translator 标记（扩展注入子树） */
 function shouldSkipElement(el: Element): boolean {
-  return el.hasAttribute('data-llm-translator');
+  return el.hasAttribute('data-llm-translator') || (el.hasAttribute('contenteditable')
+    && el.getAttribute('contenteditable')?.toLowerCase() !== 'false')
+    || el.getAttribute('role') === 'textbox';
 }
 
 /**
@@ -87,10 +89,10 @@ function shouldSkipElement(el: Element): boolean {
  * 防御用途：当遍历根本身位于注入子树内部（调用方切入）时仍能排除整棵子树。
  * 正常自顶向下遍历时，注入元素在自身处即被 shouldSkipElement 剪枝，不会触达后代。
  */
-function hasTranslatorAncestor(el: Element): boolean {
+function hasExcludedAncestor(el: Element): boolean {
   let parent = el.parentElement;
   while (parent) {
-    if (shouldSkipElement(parent)) {
+    if (shouldSkipElement(parent) || SKIP_TAGS.has(parent.tagName)) {
       return true;
     }
     parent = parent.parentElement;
@@ -152,54 +154,18 @@ function getDirectTextNodes(el: Node): Text[] {
   return textNodes;
 }
 
-/** 计算元素在同标签兄弟中的序号（用于 DOM 路径，保证路径唯一） */
-function indexAmongTagSiblings(el: Element): number {
-  const parent = el.parentNode;
-  if (!parent) {
-    return 0;
-  }
-  let index = 0;
-  for (const child of parent.childNodes) {
-    if (child === el) {
-      break;
-    }
-    if (child instanceof Element && child.tagName === el.tagName) {
-      index++;
-    }
-  }
-  return index;
-}
-
-/** 构建元素的 DOM 路径（如 html[0]/body[0]/p[1]），逐层带同标签序号以保证唯一 */
-function buildDomPath(el: Element): string {
-  const parts: string[] = [];
-  let cur: Element | null = el;
-  while (cur) {
-    parts.unshift(`${cur.tagName.toLowerCase()}[${indexAmongTagSiblings(cur)}]`);
-    cur = cur.parentElement;
-  }
-  return parts.join('/');
-}
-
-/** 文本哈希（确定性 32 位 -> base36，供 id 区分同路径不同文本） */
-function hashText(text: string): string {
-  let h = 0;
-  for (let i = 0; i < text.length; i++) {
-    h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
-  }
-  return (h >>> 0).toString(36);
-}
-
-/** 生成段 ID：基于 DOM 路径 + 文本哈希（唯一标识） */
-function generateSegmentId(el: HTMLElement, text: string): string {
-  return `${buildDomPath(el)}:${hashText(text)}`;
+// IDs correlate a segment with its batch response; caching uses source text separately.
+// A document-scoped prefix avoids collisions when the worker coalesces multiple tabs.
+const documentPrefix = crypto.getRandomValues(new Uint32Array(3)).join('-');
+let nextSegmentId = 0;
+function generateSegmentId(): string {
+  return `${documentPrefix}:${++nextSegmentId}`;
 }
 
 /** 判断语义收集时是否应剪枝当前元素及其全部子树。 */
 function shouldPruneSemanticElement(el: Element, options: SegmenterOptions): boolean {
   return (
     shouldSkipElement(el) ||
-    hasTranslatorAncestor(el) ||
     SKIP_TAGS.has(el.tagName) ||
     (!options.skipVisibilityCheck && el instanceof HTMLElement && isHiddenByDisplay(el))
   );
@@ -247,7 +213,7 @@ function buildFlatSegment(el: HTMLElement, textNodes: Text[]): SegmentRecord | n
     return null;
   }
   return {
-    id: generateSegmentId(el, trimmedText),
+    id: generateSegmentId(),
     el,
     textNodes,
     originalText: trimmedText,
@@ -267,7 +233,7 @@ function buildSemanticSegment(el: HTMLElement, options: SegmenterOptions): Segme
     sourceText: node.data,
   }));
   return {
-    id: generateSegmentId(el, originalText),
+    id: generateSegmentId(),
     el,
     textNodes,
     originalText,
@@ -289,7 +255,7 @@ export function* walkSegmentsGen(
 
     if (node.nodeType === Node.ELEMENT_NODE) {
       const el = node as Element;
-      if (shouldSkipElement(el) || hasTranslatorAncestor(el)) return;
+      if (shouldSkipElement(el)) return;
       if (SKIP_TAGS.has(el.tagName)) return;
       if (!options.skipVisibilityCheck && el instanceof HTMLElement && isHiddenByDisplay(el)) {
         return;
@@ -311,6 +277,9 @@ export function* walkSegmentsGen(
       }
     }
   }
+  // Incremental discovery may begin below an editable or injected ancestor.
+  if ((root.ownerDocument ?? (root as Document)).designMode?.toLowerCase() === 'on'
+    || (root instanceof Element && hasExcludedAncestor(root))) return;
   yield* traverse(root);
 }
 
@@ -351,6 +320,9 @@ export function* walkSemanticSegmentsGen(
       }
     }
   }
+  // Incremental discovery may begin below an editable or injected ancestor.
+  if ((root.ownerDocument ?? (root as Document)).designMode?.toLowerCase() === 'on'
+    || (root instanceof Element && hasExcludedAncestor(root))) return;
   yield* traverse(root, false);
 }
 

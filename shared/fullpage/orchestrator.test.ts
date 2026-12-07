@@ -30,8 +30,8 @@ function setupBrowser(translateImpl: TranslateImpl = defaultTranslate) {
   const translateMessage = vi.fn();
   const sendMessage = vi.fn(
     async (msg: { type: string; payload?: { text: string; targetLang: string } }) => {
-      if (msg.type === 'get-translation-capabilities') {
-        return { batchStream: false };
+      if (msg.type === 'start-fullpage-session') {
+        return { batchStream: false, cacheScope: 'scope', sessionId: 'sid', targetLang: 'zh-CN', recipient: 'test' };
       }
       if (msg.type === 'translate' && msg.payload) {
         translateMessage(msg);
@@ -135,7 +135,7 @@ function setupBatchBrowser(
 ) {
   const translateMessage = vi.fn();
   const sendMessage = vi.fn(async (msg: { type: string; payload?: { text: string } }) => {
-    if (msg.type === 'get-translation-capabilities') return resolveCapabilities();
+    if (msg.type === 'start-fullpage-session') return { cacheScope: 'scope', sessionId: 'sid', targetLang: 'zh-CN', recipient: 'test', ...(await resolveCapabilities() as object) };
     if (msg.type === 'translate' && msg.payload) {
       translateMessage(msg);
       return defaultTranslate(msg.payload.text);
@@ -354,7 +354,7 @@ describe('start - 基本流程', () => {
     const state = __getState();
     expect(state.active).toBe(true);
     expect(state.mode).toBe('replace');
-    expect(state.targetLang).toBe('简体中文');
+    expect(state.targetLang).toBe('zh-CN');
     expect(state.records).toHaveLength(2);
     expect(state.records.every((r) => r.status === 'done')).toBe(true);
 
@@ -370,7 +370,8 @@ describe('start - 基本流程', () => {
     expect(sendMessage).toHaveBeenCalledTimes(2);
     expect(sendMessage).toHaveBeenCalledWith({
       type: 'translate',
-      payload: { text: 'Hello world', targetLang: '简体中文' },
+      sessionId: 'sid',
+      payload: { text: 'Hello world', targetLang: 'zh-CN' },
     });
     expect(state.cache.size).toBe(2);
   });
@@ -811,7 +812,8 @@ describe('增量翻译（MutationObserver + 200ms 防抖）', () => {
     expect(sendMessage).toHaveBeenCalledTimes(2);
     expect(sendMessage).toHaveBeenLastCalledWith({
       type: 'translate',
-      payload: { text: 'dynamic text', targetLang: '简体中文' },
+      sessionId: 'sid',
+      payload: { text: 'dynamic text', targetLang: 'zh-CN' },
     });
     expect(p.textContent).toBe('[译] dynamic text');
     expect(__getState().records).toHaveLength(2);
@@ -1494,7 +1496,7 @@ describe('LLM semantic batch orchestration', () => {
 
     await start('replace');
 
-    expect(runtimeSendMessage).toHaveBeenCalledWith({ type: 'get-translation-capabilities' });
+    expect(runtimeSendMessage).toHaveBeenCalledWith({ type: 'start-fullpage-session' });
     expect(connect).toHaveBeenCalledWith({ name: 'fullpage-translate-batch-stream' });
     expect(sendMessage).not.toHaveBeenCalled();
     expect(__getState().records).toHaveLength(1);
@@ -1517,10 +1519,11 @@ describe('LLM semantic batch orchestration', () => {
 
     await start('replace');
 
-    expect(runtimeSendMessage).toHaveBeenCalledWith({ type: 'get-translation-capabilities' });
+    expect(runtimeSendMessage).toHaveBeenCalledWith({ type: 'start-fullpage-session' });
     expect(sendMessage).toHaveBeenCalledWith({
       type: 'translate',
-      payload: { text: 'Hello world', targetLang: '简体中文' },
+      sessionId: 'sid',
+      payload: { text: 'Hello world', targetLang: 'zh-CN' },
     });
     expect(connect).not.toHaveBeenCalled();
   });
@@ -1567,7 +1570,7 @@ describe('LLM semantic batch orchestration', () => {
       return capabilityAttempt === 1 ? { batchStream: 'yes' } : { batchStream: true };
     });
 
-    await expect(start('replace')).rejects.toThrow('Invalid translation capabilities response');
+    await expect(start('replace')).rejects.toThrow('Invalid full-page session response');
 
     expect(runtimeSendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage).not.toHaveBeenCalled();
@@ -1727,7 +1730,7 @@ describe('LLM semantic batch orchestration', () => {
       resolveCapabilities = resolve;
     });
     const sendMessage = vi.fn((message: { type: string }) => {
-      if (message.type === 'get-translation-capabilities') return capabilities;
+      if (message.type === 'start-fullpage-session') return capabilities.then((caps) => ({ ...caps, cacheScope: 'scope', sessionId: 'sid', targetLang: 'zh-CN', recipient: 'test' }));
       return Promise.resolve({});
     });
     const connect = vi.fn();
@@ -1744,7 +1747,7 @@ describe('LLM semantic batch orchestration', () => {
 
     const startPromise = start('replace');
     await drainMicrotasks();
-    expect(sendMessage).toHaveBeenCalledWith({ type: 'get-translation-capabilities' });
+    expect(sendMessage).toHaveBeenCalledWith({ type: 'start-fullpage-session' });
 
     __reset();
     resolveCapabilities({ batchStream: true });
@@ -1856,5 +1859,69 @@ describe('LLM semantic batch orchestration', () => {
     expect(sendMessage).not.toHaveBeenCalled();
     expect(document.querySelector('p')?.textContent).toBe('[批] retry text');
     expect(__getState().records[0].status).toBe('done');
+  });
+});
+
+
+describe('full-page session regressions', () => {
+  it('drains off-screen and dynamic paragraphs after restore in a second generation', async () => {
+    vi.useFakeTimers();
+    const { sendMessage } = setupBrowser();
+    document.body.innerHTML = '<p>Below fold</p>';
+    setClientRectsNonEmpty(document.querySelectorAll('p'));
+    mockViewportLayout(new Set());
+    installMockIO();
+    for (let generation = 0; generation < 2; generation++) {
+      await start('replace');
+      await vi.advanceTimersByTimeAsync(300);
+      expect(document.querySelector('p')!.textContent).toBe('[译] Below fold');
+      if (generation === 0) clickToolbarButtonByText('恢复原文');
+    }
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    const fresh = document.createElement('p');
+    fresh.textContent = 'Added on second run';
+    document.body.append(fresh);
+    const editor = document.createElement('div');
+    editor.setAttribute('contenteditable', 'true');
+    editor.innerHTML = '<p>Unsent text</p>';
+    document.body.append(editor);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(fresh.textContent).toBe('[译] Added on second run');
+    expect(editor.textContent).toBe('Unsent text');
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('limits in-flight traditional requests across separate discovery and dynamic batches', async () => {
+    vi.useFakeTimers();
+    const unblock: Array<() => void> = [];
+    let inFlight = 0;
+    let peak = 0;
+    const { sendMessage } = setupBrowser((text) => new Promise((resolve) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      unblock.push(() => { inFlight--; resolve({ translatedText: text }); });
+    }));
+    document.body.innerHTML = '<p>One</p><p>Two</p><p>Three</p>';
+    await start('replace');
+    document.body.insertAdjacentHTML('beforeend', '<p>Four</p><p>Five</p>');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sendMessage).toHaveBeenCalledTimes(3);
+    unblock.shift()!();
+    await drainMicrotasks();
+    expect(sendMessage).toHaveBeenCalledTimes(4);
+    while (unblock.length) { unblock.shift()!(); await drainMicrotasks(); }
+    expect(peak).toBe(3);
+    expect(__getState().records.every((r) => r.status === 'done')).toBe(true);
+  });
+
+  it('only queries the recipient and session metadata when full-page confirmation is cancelled', async () => {
+    const { sendMessage, connect } = setupBrowser();
+    document.body.innerHTML = '<p>Unsent sample</p>';
+    const approve = vi.fn(() => false);
+    await start('replace', approve);
+    expect(approve).toHaveBeenCalledWith('test');
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+    expect(__getState().active).toBe(false);
   });
 });

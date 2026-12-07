@@ -12,8 +12,11 @@ import type {
   TranslateResult,
   LlmProtocol,
 } from '@/shared/types';
-import { getProviders, setProviders, getSettings, setSettings } from '@/shared/storage';
-import { DEFAULT_ACTIVE_SOURCE_ID } from '@/shared/translator/builtin-sources';
+import { getProviders, getSettings, mutateConfig } from '@/shared/storage';
+import { DEFAULT_ACTIVE_SOURCE_ID, getProviderDisplayName } from '@/shared/translator/builtin-sources';
+import { errorFeedback } from '@/shared/translator/error';
+import { sourceConfigMessages, type SourceFeedbackKey } from '@/shared/i18n/settings';
+import { useUiLocale } from '@/shared/i18n/vue';
 import {
   DEFAULT_LLM_BASE_URL_BY_PROTOCOL,
   resolveLlmEndpoint,
@@ -26,7 +29,8 @@ import Select from '@/shared/ui/components/select/Select.vue';
 import Badge from '@/shared/ui/components/badge/Badge.vue';
 import LanguageSelect from '@/shared/ui/components/language-select/LanguageSelect.vue';
 import AccelSettings from '@/shared/ui/AccelSettings.vue';
-import { findLanguageByCode } from '@/shared/language-catalog';
+import { bindProviderCredential, describeRecipient, httpOrigin } from '@/shared/recipient';
+import { findConfiguredLanguage } from '@/shared/language-catalog';
 
 const props = withDefaults(defineProps<{
   variant?: 'popup' | 'options';
@@ -34,13 +38,29 @@ const props = withDefaults(defineProps<{
   variant: 'options',
 });
 
+const locale = useUiLocale();
+const copy = computed(() => sourceConfigMessages[locale.value]);
+type TestMessage =
+  | { phase: 'testing' }
+  | { phase: 'success'; text: string }
+  | { phase: 'error'; reason: 'emptyTranslation' | 'emptyTranslationHint' | 'connectionFailed' }
+  | { phase: 'error'; reason: 'input'; key: SourceFeedbackKey }
+  | { phase: 'error'; reason: 'provider'; result: TranslateResult };
+
 const providers = ref<ProviderConfig[]>([]);
+const savedProviders = ref<Record<string, ProviderConfig>>({});
+const feedback = ref<{ key: SourceFeedbackKey } | { detail: string } | null>(null);
+const feedbackMessage = computed(() => {
+  const message = feedback.value;
+  return message ? ('key' in message ? copy.value.feedback[message.key] : message.detail) : '';
+});
+const testVersions = new Map<string, number>();
 const activeSourceId = ref<string>(DEFAULT_ACTIVE_SOURCE_ID);
 const allSources = ref<ProviderConfig[]>([]);
 // 默认目标语言（BCP 47 代码；空字符串 = 跟随浏览器首选语言，#81）
 const targetLang = ref('');
-const testMsgs = ref<Record<string, string>>({});
-const bannerTestMsg = ref('');
+const testMsgs = ref<Record<string, TestMessage | undefined>>({});
+const bannerTestMsg = ref<TestMessage | null>(null);
 const browserLang = ref(navigator.language || '');
 const collapsedCards = ref<Record<string, boolean>>({});
 const langSelect = ref<InstanceType<typeof LanguageSelect> | null>(null);
@@ -82,19 +102,18 @@ function isLlmType(type: ProviderType): boolean {
 }
 
 function baseUrlPlaceholder(type: ProviderType): string {
-  if (type === 'llm') return '如 https://api.openai.com/v1';
-  return '默认官方端点,可改';
+  return type === 'llm' ? copy.value.llmUrlPlaceholder : copy.value.traditionalUrlPlaceholder;
 }
 
 function apiKeyPlaceholder(type: ProviderType): string {
-  return isLlmType(type) ? 'API Key(Ollama 可留空)' : '留空使用免 Key 兜底;填入则走官方 API';
+  return isLlmType(type) ? copy.value.llmKeyPlaceholder : copy.value.traditionalKeyPlaceholder;
 }
 
 const isFallback = computed(() => activeSourceId.value.startsWith('builtin:'));
 
 const activeSourceName = computed(() => {
   const s = allSources.value.find((x) => x.id === activeSourceId.value);
-  return s?.name ?? '免 Key 兜底';
+  return s ? getProviderDisplayName(s, locale.value) : copy.value.freeFallback;
 });
 
 function sendMessage<T>(message: Message): Promise<T> {
@@ -109,10 +128,11 @@ async function loadActiveSources() {
 
 onMounted(async () => {
   await loadActiveSources();
-  providers.value = await getProviders();
+  const stored = await getProviders();
+  savedProviders.value = Object.fromEntries(stored.map((p) => [p.id, { ...p }]));
+  providers.value = stored.map((p) => ({ ...p }));
   const s = await getSettings();
-  // 未知/历史遗留值（旧版展示名）视为未配置 → 跟随浏览器首选语言（#81）
-  targetLang.value = findLanguageByCode(s.defaultTargetLang ?? '') ? s.defaultTargetLang : '';
+  targetLang.value = findConfiguredLanguage(s.defaultTargetLang)?.code ?? '';
 
   if (props.variant === 'popup') {
     await nextTick();
@@ -130,27 +150,69 @@ defineExpose({
   addProvider,
 });
 
-async function saveProviders() {
-  await setProviders(providers.value);
-  await loadActiveSources();
+function dirty(p: ProviderConfig) {
+  return JSON.stringify(p) !== JSON.stringify(savedProviders.value[p.id]);
 }
 
-// 选择即持久化（#81）：空字符串表示跟随浏览器首选语言
-async function saveTargetLang() {
-  const s = await getSettings();
-  await setSettings({ ...s, defaultTargetLang: targetLang.value });
+function editDraft(p: ProviderConfig) {
+  if (p.apiKey && p.apiKeyOrigin !== httpOrigin(p.baseUrl)) {
+    delete p.apiKey;
+    delete p.apiKeyOrigin;
+    feedback.value = { key: 'recipientChanged' };
+  }
+  delete testMsgs.value[p.id];
+  testVersions.set(p.id, (testVersions.get(p.id) ?? 0) + 1);
+}
+
+function updateKey(p: ProviderConfig, key?: string) {
+  p.apiKey = key;
+  p.apiKeyOrigin = key ? httpOrigin(p.baseUrl) : undefined;
+  editDraft(p);
+}
+
+function validateDraft(p: ProviderConfig): SourceFeedbackKey | null {
+  if (!p.name.trim()) return 'nameRequired';
+  if (!httpOrigin(p.baseUrl)) return 'invalidAddress';
+  if (p.type === 'llm' && !p.model.trim()) return 'modelRequired';
+  return null;
+}
+
+async function saveDraft(p: ProviderConfig) {
+  const invalid = validateDraft(p);
+  feedback.value = invalid ? { key: invalid } : null;
+  if (invalid) return;
+  try {
+    const raw = JSON.stringify(p);
+    const snapshot = bindProviderCredential(p);
+    await mutateConfig({ kind: 'save-provider', provider: snapshot, expected: savedProviders.value[p.id] ?? null });
+    savedProviders.value[p.id] = snapshot;
+    if (JSON.stringify(p) === raw) providers.value = providers.value.map((item) => item.id === p.id ? { ...snapshot } : item);
+    feedback.value = { key: 'saved' };
+    await loadActiveSources();
+  } catch (err) { feedback.value = { detail: (err as Error).message }; }
+}
+
+function cancelDraft(p: ProviderConfig) {
+  const saved = savedProviders.value[p.id];
+  providers.value = saved ? providers.value.map((item) => item.id === p.id ? { ...saved } : item)
+    : providers.value.filter((item) => item.id !== p.id);
+  delete testMsgs.value[p.id];
+  testVersions.set(p.id, (testVersions.get(p.id) ?? 0) + 1);
+  feedback.value = null;
 }
 
 async function onTargetLangChange(code: string) {
-  targetLang.value = code;
-  await saveTargetLang();
+  try {
+    await mutateConfig({ kind: 'language', code });
+    targetLang.value = code;
+  } catch (err) { feedback.value = { detail: (err as Error).message }; }
 }
 
 async function addProvider() {
   const id = crypto.randomUUID();
   providers.value.push({
     id,
-    name: '新提供方',
+    name: copy.value.newProviderName,
     type: 'llm',
     baseUrl: DEFAULT_BASE_URL['llm'],
     apiKey: '',
@@ -161,7 +223,6 @@ async function addProvider() {
   if (props.variant === 'popup') {
     collapsedCards.value[id] = false;
   }
-  await saveProviders();
 }
 
 async function configureOwnSource() {
@@ -173,41 +234,47 @@ async function configureOwnSource() {
 }
 
 async function removeProvider(id: string) {
-  if (activeSourceId.value === id) {
-    await sendMessage({ type: 'set-active-source', payload: { id: FALLBACK_SOURCE_ID } });
-  }
-  providers.value = providers.value.filter((p) => p.id !== id);
-  delete collapsedCards.value[id];
-  await saveProviders();
+  const expected = savedProviders.value[id];
+  if (!expected) return;
+  const switching = activeSourceId.value === id;
+  if (!window.confirm(copy.value.deleteProvider(expected.name, switching))) return;
+  try {
+    await mutateConfig({ kind: 'delete-provider', id, expected, expectedActiveId: activeSourceId.value });
+    delete savedProviders.value[id];
+    providers.value = providers.value.filter((p) => p.id !== id);
+    await loadActiveSources();
+  } catch (err) { feedback.value = { detail: (err as Error).message }; }
 }
 
 async function activate(id: string) {
   const target = activeSourceId.value === id ? FALLBACK_SOURCE_ID : id;
-  await sendMessage({ type: 'set-active-source', payload: { id: target } });
-  await loadActiveSources();
+  const from = savedProviders.value[activeSourceId.value];
+  const fromOrigin = from && httpOrigin(from.baseUrl);
+  const fromLocal = from?.responseStyle === 'ollama' || (fromOrigin && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(fromOrigin).hostname));
+  if (target === FALLBACK_SOURCE_ID) {
+    if (!window.confirm(copy.value.confirmPublicSource)) return;
+  } else if (fromLocal) {
+    const next = savedProviders.value[target];
+    const recipient = describeRecipient(await getSettings(), next, false, locale.value);
+    if (!window.confirm(copy.value.confirmLeavingLocalSource(from.name, recipient))) return;
+  }
+  try {
+    await mutateConfig({ kind: 'activate', id: target, expectedActiveId: activeSourceId.value });
+    await loadActiveSources();
+  } catch (err) { feedback.value = { detail: (err as Error).message }; }
 }
 
 async function onTypeChange(p: ProviderConfig) {
   if (isKnownDefaultBaseUrl(p.baseUrl)) {
     p.baseUrl = DEFAULT_BASE_URL[p.type];
   }
-  if (p.type !== 'llm') {
-    delete p.responseStyle;
-  }
+  delete p.category;
+  if (p.type !== 'llm') delete p.responseStyle;
+  else p.responseStyle ??= 'openai-completions';
   const next = { ...testMsgs.value };
   delete next[p.id];
   testMsgs.value = next;
-  await saveProviders();
-}
-
-function responseStyleHint(style: NonNullable<ProviderConfig['responseStyle']>): string {
-  if (style === 'openai-responses')
-    return '适用于 OpenAI Responses API(如 https://api.openai.com/v1)';
-  if (style === 'anthropic')
-    return '适用于原生 Anthropic Messages API(如 https://api.anthropic.com/v1)';
-  if (style === 'ollama')
-    return '适用于本地 Ollama Chat API(如 http://localhost:11434)';
-  return '适用于 OpenAI Chat Completions API(如 https://api.openai.com/v1)';
+  editDraft(p);
 }
 
 async function onResponseStyleChange(p: ProviderConfig, style: LlmProtocol) {
@@ -218,37 +285,62 @@ async function onResponseStyleChange(p: ProviderConfig, style: LlmProtocol) {
   const next = { ...testMsgs.value };
   delete next[p.id];
   testMsgs.value = next;
-  await saveProviders();
+  editDraft(p);
 }
 
 async function testProvider(p: ProviderConfig) {
-  testMsgs.value = { ...testMsgs.value, [p.id]: '测试中…' };
-  const resp = await sendMessage<TranslateResult>({ type: 'test-provider', payload: p });
-  testMsgs.value = {
-    ...testMsgs.value,
-    [p.id]: resp.error ? `❌ ${resp.error}` : `✅ ${resp.translatedText}`,
-  };
+  const invalid = validateDraft(p);
+  if (invalid) {
+    testMsgs.value[p.id] = { phase: 'error', reason: 'input', key: invalid };
+    return;
+  }
+  const version = (testVersions.get(p.id) ?? 0) + 1;
+  testVersions.set(p.id, version);
+  testMsgs.value[p.id] = { phase: 'testing' };
+  try {
+    const resp = await sendMessage<TranslateResult>({ type: 'test-provider', payload: { ...p } });
+    if (version !== testVersions.get(p.id)) return;
+    testMsgs.value[p.id] = resultMessage(resp, 'emptyTranslationHint');
+  } catch {
+    if (version === testVersions.get(p.id)) testMsgs.value[p.id] = { phase: 'error', reason: 'connectionFailed' };
+  }
 }
 
 async function testBuiltin() {
   const cfg = allSources.value.find((s) => s.id === activeSourceId.value);
   if (!cfg) return;
-  bannerTestMsg.value = '测试中…';
-  const resp = await sendMessage<TranslateResult>({ type: 'test-provider', payload: cfg });
-  bannerTestMsg.value = resp.error ? `❌ ${resp.error}` : `✅ ${resp.translatedText}`;
+  bannerTestMsg.value = { phase: 'testing' };
+  try {
+    const resp = await sendMessage<TranslateResult>({ type: 'test-provider', payload: cfg });
+    bannerTestMsg.value = resultMessage(resp, 'emptyTranslation');
+  } catch {
+    bannerTestMsg.value = { phase: 'error', reason: 'connectionFailed' };
+  }
 }
 
-function isOk(msg: string): boolean {
-  return msg.startsWith('✅');
+function resultMessage(result: TranslateResult, emptyReason: 'emptyTranslation' | 'emptyTranslationHint'): TestMessage {
+  if (result.error) return { phase: 'error', reason: 'provider', result };
+  if (!result.translatedText?.trim()) return { phase: 'error', reason: emptyReason };
+  return { phase: 'success', text: result.translatedText };
 }
 
-function isErr(msg: string): boolean {
-  return msg.startsWith('❌');
+function testMessageText(message: TestMessage | null | undefined): string {
+  if (!message) return '';
+  if (message.phase === 'testing') return copy.value.testing;
+  if (message.phase === 'success') return `✅ ${message.text}`;
+  if (message.reason === 'provider') {
+    const { error, errorType } = message.result;
+    const detail = error ?? copy.value.connectionFailed;
+    const summary = errorType && locale.value === 'en' ? errorFeedback(errorType, locale.value).main : '';
+    return `❌ ${summary && summary !== detail ? `${summary} ${detail}` : detail}`;
+  }
+  const detail = message.reason === 'input' ? copy.value.feedback[message.key] : copy.value[message.reason];
+  return `❌ ${detail}`;
 }
 
-function messageVariant(msg: string): 'success' | 'destructive' | 'secondary' {
-  if (isOk(msg)) return 'success';
-  if (isErr(msg)) return 'destructive';
+function messageVariant(msg: TestMessage | null | undefined): 'success' | 'destructive' | 'secondary' {
+  if (msg?.phase === 'success') return 'success';
+  if (msg?.phase === 'error') return 'destructive';
   return 'secondary';
 }
 
@@ -266,17 +358,23 @@ function isCollapsed(id: string): boolean {
     class="source-config flex flex-col gap-3 text-sm text-foreground"
     :class="variant === 'popup' ? 'source-config--popup' : 'source-config--options'"
   >
+    <p
+      v-if="feedbackMessage"
+      role="status"
+    >
+      {{ feedbackMessage }}
+    </p>
     <section class="space-y-2">
-      <Label>默认目标语言</Label>
+      <Label>{{ copy.targetLanguage }}</Label>
       <LanguageSelect
         ref="langSelect"
         :model-value="targetLang"
         allow-browser-default
-        aria-label="默认目标语言"
+        :aria-label="copy.targetLanguage"
         @update:model-value="onTargetLangChange"
       />
       <p class="text-xs leading-5 text-muted-foreground">
-        选择「跟随浏览器语言」时按浏览器首选语言解析（{{ browserLang }}）。
+        {{ copy.browserLanguageHint(browserLang) }}
       </p>
     </section>
 
@@ -286,10 +384,10 @@ function isCollapsed(id: string): boolean {
         class="space-y-1"
       >
         <h2 class="text-base font-semibold text-foreground">
-          翻译源管理
+          {{ copy.providersTitle }}
         </h2>
         <p class="text-xs leading-5 text-muted-foreground">
-          未配置时使用免 Key 兜底翻译;配置自有源后覆盖兜底。
+          {{ copy.providersDescription }}
         </p>
       </div>
 
@@ -298,7 +396,7 @@ function isCollapsed(id: string): boolean {
         :class="isFallback ? 'bg-muted' : 'bg-card'"
         :data-state="isFallback ? 'fallback' : 'active'"
         role="status"
-        :aria-label="`当前生效:${isFallback ? '免 Key 兜底' : activeSourceName}`"
+        :aria-label="copy.activeSourceLabel(isFallback ? copy.freeFallback : activeSourceName)"
       >
         <span
           class="mt-1.5 h-2 w-2 flex-none rounded-full"
@@ -307,17 +405,17 @@ function isCollapsed(id: string): boolean {
         />
         <div class="min-w-0 flex-1">
           <div class="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-            当前生效
+            {{ copy.activeSource }}
           </div>
           <div class="mt-0.5 truncate text-sm font-semibold text-foreground">
-            {{ isFallback ? '免 Key 兜底' : activeSourceName }}
+            {{ isFallback ? copy.freeFallback : activeSourceName }}
           </div>
           <div class="mt-1 text-xs leading-5 text-muted-foreground">
             <template v-if="isFallback">
-              未配置自有源,待翻译文本将外传到 Google / 微软完成翻译。
+              {{ copy.fallbackRecipient }}
             </template>
             <template v-else>
-              翻译请求将发送到该翻译源。
+              {{ copy.providerRecipient }}
             </template>
           </div>
         </div>
@@ -328,7 +426,7 @@ function isCollapsed(id: string): boolean {
           class="h-auto px-0 py-0"
           @click="configureOwnSource"
         >
-          配置自有源 →
+          {{ copy.configureOwnSourceLink }}
         </Button>
       </Card>
 
@@ -339,17 +437,17 @@ function isCollapsed(id: string): boolean {
         <Button
           variant="outline"
           size="sm"
-          :disabled="bannerTestMsg === '测试中…'"
+          :disabled="bannerTestMsg?.phase === 'testing'"
           @click="testBuiltin"
         >
-          测试连通
+          {{ copy.testConnection }}
         </Button>
         <Badge
           v-if="bannerTestMsg"
           class="test-msg inline"
           :variant="messageVariant(bannerTestMsg)"
         >
-          {{ bannerTestMsg }}
+          {{ testMessageText(bannerTestMsg) }}
         </Badge>
       </div>
 
@@ -358,7 +456,7 @@ function isCollapsed(id: string): boolean {
         class="w-full"
         @click="configureOwnSource"
       >
-        + 配置自有源
+        {{ copy.configureOwnSourceButton }}
       </Button>
 
       <Card
@@ -371,85 +469,89 @@ function isCollapsed(id: string): boolean {
       >
         <div
           class="flex items-center gap-2 p-3"
-          :class="variant === 'popup' ? 'cursor-pointer' : ''"
-          :aria-expanded="variant === 'popup' ? !isCollapsed(p.id) : undefined"
-          @click="variant === 'popup' ? toggleCollapse(p.id) : undefined"
         >
+          <Button
+            v-if="variant === 'popup'"
+            variant="ghost"
+            size="sm"
+            :aria-expanded="!isCollapsed(p.id)"
+            :aria-controls="`details-${p.id}`"
+            :aria-label="isCollapsed(p.id) ? copy.expandProvider(p.name) : copy.collapseProvider(p.name)"
+            @click="toggleCollapse(p.id)"
+          >
+            {{ isCollapsed(p.id) ? '▸' : '▾' }}
+          </Button>
           <Input
             v-model="p.name"
             class="min-w-0 flex-1"
-            placeholder="名称"
+            :placeholder="copy.providerName"
             @click.stop
-            @change="saveProviders"
+            @update:model-value="editDraft(p)"
           />
           <Button
             size="sm"
             :variant="activeSourceId === p.id ? 'default' : 'outline'"
+            :disabled="!savedProviders[p.id] || dirty(p)"
             @click.stop="activate(p.id)"
           >
-            {{ activeSourceId === p.id ? '已启用' : '启用' }}
+            {{ activeSourceId === p.id ? copy.usePublicSource : copy.enable }}
           </Button>
           <Button
+            v-if="savedProviders[p.id]"
             size="sm"
             variant="ghost"
             @click.stop="removeProvider(p.id)"
           >
-            删除
+            {{ copy.delete }}
           </Button>
-          <span
-            v-if="variant === 'popup'"
-            class="grid h-5 w-5 flex-none place-items-center text-xs text-muted-foreground transition-transform"
-            :class="isCollapsed(p.id) ? '' : 'rotate-90'"
-            aria-hidden="true"
-          >
-            ▸
-          </span>
         </div>
 
         <div
           v-show="variant !== 'popup' || !isCollapsed(p.id)"
+          :id="`details-${p.id}`"
           class="flex flex-col gap-2 px-3 pb-3"
         >
           <Select
             v-model="p.type"
+            :aria-label="copy.providerType"
             @change="onTypeChange(p)"
           >
-            <optgroup label="LLM 接口配置">
+            <optgroup :label="copy.llmGroup">
               <option value="llm">
-                LLM
+                {{ copy.llm }}
               </option>
             </optgroup>
-            <optgroup label="传统翻译">
+            <optgroup :label="copy.traditionalGroup">
               <option value="google">
-                Google 翻译
+                {{ copy.googleTranslate }}
               </option>
               <option value="microsoft">
-                微软翻译
+                {{ copy.microsoftTranslate }}
               </option>
             </optgroup>
           </Select>
 
           <div class="grid gap-2 sm:grid-cols-2">
             <div class="grid gap-1">
-              <Label :for="`base-url-${p.id}`">Base URL</Label>
+              <Label :for="`base-url-${p.id}`">{{ copy.baseUrl }}</Label>
               <Input
                 :id="`base-url-${p.id}`"
                 v-model="p.baseUrl"
                 data-testid="base-url"
                 :placeholder="baseUrlPlaceholder(p.type)"
-                @change="saveProviders"
+                @update:model-value="editDraft(p)"
               />
             </div>
             <div
               v-if="isLlmType(p.type)"
               class="grid gap-1"
             >
-              <Label :for="`model-${p.id}`">模型名</Label>
+              <Label :for="`model-${p.id}`">{{ copy.model }}</Label>
               <Input
                 :id="`model-${p.id}`"
                 v-model="p.model"
-                placeholder="模型名"
-                @change="saveProviders"
+                :placeholder="copy.model"
+                @update:model-value="editDraft(p)"
               />
             </div>
           </div>
@@ -458,8 +560,10 @@ function isCollapsed(id: string): boolean {
             v-if="isLlmType(p.type)"
             class="flex flex-wrap items-center gap-2 rounded-md bg-muted p-2"
             data-testid="response-style"
+            role="group"
+            :aria-label="copy.protocol"
           >
-            <span class="text-xs font-medium text-muted-foreground">请求协议</span>
+            <span class="text-xs font-medium text-muted-foreground">{{ copy.protocol }}</span>
             <label class="inline-flex items-center gap-1 text-xs text-foreground">
               <input
                 type="radio"
@@ -468,7 +572,7 @@ function isCollapsed(id: string): boolean {
                 :checked="(p.responseStyle ?? 'openai-completions') === 'openai-completions'"
                 @change="onResponseStyleChange(p, 'openai-completions')"
               >
-              OpenAI Chat Completions
+              {{ copy.protocolNames['openai-completions'] }}
             </label>
             <label class="inline-flex items-center gap-1 text-xs text-foreground">
               <input
@@ -478,7 +582,7 @@ function isCollapsed(id: string): boolean {
                 :checked="p.responseStyle === 'openai-responses'"
                 @change="onResponseStyleChange(p, 'openai-responses')"
               >
-              OpenAI Responses
+              {{ copy.protocolNames['openai-responses'] }}
             </label>
             <label class="inline-flex items-center gap-1 text-xs text-foreground">
               <input
@@ -488,7 +592,7 @@ function isCollapsed(id: string): boolean {
                 :checked="p.responseStyle === 'anthropic'"
                 @change="onResponseStyleChange(p, 'anthropic')"
               >
-              Anthropic Messages
+              {{ copy.protocolNames.anthropic }}
             </label>
             <label class="inline-flex items-center gap-1 text-xs text-foreground">
               <input
@@ -498,26 +602,27 @@ function isCollapsed(id: string): boolean {
                 :checked="p.responseStyle === 'ollama'"
                 @change="onResponseStyleChange(p, 'ollama')"
               >
-              Ollama Chat
+              {{ copy.protocolNames.ollama }}
             </label>
             <span class="min-w-0 flex-1 text-xs leading-5 text-muted-foreground">
-              {{ responseStyleHint(p.responseStyle ?? 'openai-completions') }}
+              {{ copy.protocolHints[p.responseStyle ?? 'openai-completions'] }}
             </span>
           </div>
 
           <div class="grid gap-2 sm:grid-cols-[1fr_auto]">
             <Input
-              v-model="p.apiKey"
+              :model-value="p.apiKey"
+              :aria-label="copy.apiKey"
               type="password"
               :placeholder="apiKeyPlaceholder(p.type)"
-              @change="saveProviders"
+              @update:model-value="updateKey(p, $event)"
             />
             <Button
               variant="outline"
-              :disabled="testMsgs[p.id] === '测试中…'"
+              :disabled="testMsgs[p.id]?.phase === 'testing'"
               @click="testProvider(p)"
             >
-              测试连通
+              {{ copy.testConnection }}
             </Button>
           </div>
 
@@ -525,16 +630,36 @@ function isCollapsed(id: string): boolean {
             v-if="p.type === 'microsoft' && p.apiKey"
             v-model="p.region"
             data-testid="region"
-            placeholder="Azure 区域,如 eastus"
-            @change="saveProviders"
+            :placeholder="copy.azureRegionPlaceholder"
+            :aria-label="copy.azureRegion"
+            @update:model-value="editDraft(p)"
           />
 
+          <div
+            v-if="dirty(p)"
+            class="flex items-center gap-2"
+          >
+            <Button
+              size="sm"
+              @click="saveDraft(p)"
+            >
+              {{ copy.save }}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              @click="cancelDraft(p)"
+            >
+              {{ copy.cancel }}
+            </Button>
+            <span class="text-xs">{{ copy.unsaved }}</span>
+          </div>
           <Badge
             v-if="testMsgs[p.id]"
             class="test-msg inline w-fit"
             :variant="messageVariant(testMsgs[p.id])"
           >
-            {{ testMsgs[p.id] }}
+            {{ testMessageText(testMsgs[p.id]) }}
           </Badge>
         </div>
       </Card>
@@ -544,7 +669,7 @@ function isCollapsed(id: string): boolean {
         variant="dashed"
         @click="addProvider"
       >
-        + 添加提供方
+        {{ copy.addProvider }}
       </Button>
     </section>
 

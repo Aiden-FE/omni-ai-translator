@@ -41,6 +41,7 @@ export interface WorkbenchInputEligibility {
 /** 工作台操作（流式契约对应 port 消息 request / chunk / done / error + 用户停止） */
 export type WorkbenchAction =
   | { type: 'edit-text'; text: string }
+  | { type: 'target-changed' }
   | { type: 'clear' }
   | { type: 'stream-start' }
   | { type: 'stream-chunk'; deltaText: string }
@@ -81,13 +82,17 @@ export function reduceWorkbench(state: WorkbenchState, action: WorkbenchAction):
     case 'edit-text': {
       // 流式期间原文区锁定：编辑请求直接忽略
       if (state.outputPhase === 'streaming') return state;
+      if (action.text === state.sourceText) return state;
       const { phase } = deriveWorkbenchInput(action.text);
       return {
-        ...state,
+        ...createWorkbenchState(),
         sourceText: action.text,
         inputPhase: phase,
       };
     }
+    case 'target-changed':
+      if (state.outputPhase === 'streaming') return state;
+      return { ...createWorkbenchState(), sourceText: state.sourceText, inputPhase: state.inputPhase };
     case 'clear': {
       if (state.outputPhase === 'streaming') return state;
       return createWorkbenchState();

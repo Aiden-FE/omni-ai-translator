@@ -8,20 +8,40 @@
 import type { ProviderConfig, Settings } from '@/shared/types';
 import { isBuiltinSourceId } from '@/shared/translator/builtin-sources';
 
-/** 官方加速端点。选「官方」即等价于把该 URL 写入 accelEndpoint，不引入 preset 字段。 */
-export const OFFICIAL_ACCEL_ENDPOINT = 'https://translator.makabonka.com/api';
+/** 在运行时解码官方端点，避免把完整 URL 明文写入扩展包。 */
+export const OFFICIAL_ACCEL_ENDPOINT = atob('aHR0cHM6Ly90cmFuc2xhdG9yLm1ha2Fib25rYS5jb20vYXBp');
 
 /** 加速范围：仅免 Key 内置源 / 所有翻译源。 */
 export type AccelScope = 'builtin' | 'all';
 
 export const DEFAULT_ACCEL_SCOPE: AccelScope = 'builtin';
 
+export type AccelAddress = string | { url: string; token: string };
+
+export function isSecureAccelEndpoint(endpoint: string): boolean {
+  try {
+    const url = new URL(endpoint);
+    return url.protocol === 'https:' || (url.protocol === 'http:'
+      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname));
+  } catch {
+    return false;
+  }
+}
+
+/** A private token is valid only for the exact endpoint it was saved with. */
+export function accelAddressFor(settings: Settings, endpoint: string): AccelAddress {
+  if (isSecureAccelEndpoint(endpoint)
+    && settings.accelCredential?.endpoint === endpoint && settings.accelCredential.token) {
+    return { url: endpoint, token: settings.accelCredential.token };
+  }
+  return endpoint;
+}
+
 /**
  * 归一化用户输入的端点：trim + 去尾部斜杠。
  * 空串 / 空白 / 非法值 → null（不使用加速）。
  *
- * 只接受 http/https 绝对 URL：协议白名单是必要的最小校验，
- * 避免 `javascript:` 之类的输入被当成端点。
+ * 远程节点使用 HTTPS，HTTP 只允许本机回环。
  */
 export function normalizeAccelEndpoint(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -33,8 +53,9 @@ export function normalizeAccelEndpoint(raw: string | null | undefined): string |
   } catch {
     return null;
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-  return trimmed;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  if (!isSecureAccelEndpoint(parsed.href)) return null;
+  return parsed.href.replace(/\/+$/, '');
 }
 
 /** 从设置中解出归一化后的端点与范围（读取侧归一化，不依赖存储层深合并）。 */

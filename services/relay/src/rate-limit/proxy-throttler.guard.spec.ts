@@ -1,6 +1,23 @@
 // 守卫单测 — tracker 取 request.ip（fastify 已按 trustProxy 解析好真实来源）。
 import { describe, expect, it } from 'vitest';
-import { ProxyThrottlerGuard } from './proxy-throttler.guard.js';
+import { ProxyThrottlerGuard, rateLimitIdentity } from './proxy-throttler.guard.js';
+
+describe('rateLimitIdentity', () => {
+  it('counts IPv6 addresses sharing the first 64 bits together', () => {
+    expect(rateLimitIdentity('2001:0DB8:0001:0002:0000:0000:0000:0001'))
+      .toBe(rateLimitIdentity('2001:db8:1:2::cafe'));
+    expect(rateLimitIdentity('2001:db8:1:3::1')).not.toBe(rateLimitIdentity('2001:db8:1:2::cafe'));
+  });
+
+  it('treats IPv4 and its mapped representations as the same network identity', () => {
+    expect(rateLimitIdentity('::ffff:192.0.2.11')).toBe('192.0.2.11');
+    expect(rateLimitIdentity('::ffff:c000:20b')).toBe('192.0.2.11');
+  });
+
+  it('uses a single fallback identity for missing or invalid addresses', () => {
+    expect(rateLimitIdentity('untrusted value')).toBe('unknown');
+  });
+});
 
 // getTracker 是 protected：用测试子类把它暴露成公开方法，
 // 避免在 spec 里做类型断言绕过 TS 的可见性检查。

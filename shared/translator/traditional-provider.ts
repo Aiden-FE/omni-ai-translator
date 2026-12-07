@@ -203,6 +203,7 @@ async function callGoogleWithKey(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    redirect: 'error',
     signal,
   });
   if (!resp.ok) {
@@ -258,6 +259,7 @@ async function callMicrosoftWithKey(
     method: 'POST',
     headers,
     body: JSON.stringify([{ Text: req.text }]),
+    redirect: 'error',
     signal,
   });
   if (!resp.ok) {

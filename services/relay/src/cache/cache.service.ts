@@ -70,11 +70,11 @@ export class CacheService {
    * 批量查缓存。响应只含命中项——插件按 id 回填，
    * 未出现在 hits 中的 id 一律按未命中处理。
    */
-  async lookup(items: unknown): Promise<LookupResponse> {
+  async lookup(items: unknown, scope?: string): Promise<LookupResponse> {
     const valid = CacheService.pickValid<LookupItem>(items);
     if (valid.length === 0) return { hits: [] };
 
-    const keys = valid.map((item) => buildCacheKey(CacheService.identityOf(item)));
+    const keys = valid.map((item) => buildCacheKey(CacheService.identityOf(item), scope));
     const values = await this.redis.mget(...keys);
 
     const hits: LookupResponse['hits'] = [];
@@ -94,7 +94,7 @@ export class CacheService {
    * 批量 upsert。返回已接受的条数。
    * 非法条（缺译文等）跳过，其余照常写入。
    */
-  async commit(items: unknown): Promise<number> {
+  async commit(items: unknown, scope?: string): Promise<number> {
     const valid = CacheService.pickValid<CommitItem>(items)
       .filter((item) =>
         typeof item.translatedText === 'string'
@@ -104,7 +104,7 @@ export class CacheService {
 
     const pipeline = this.redis.pipeline();
     for (const item of valid) {
-      const key = buildCacheKey(CacheService.identityOf(item));
+      const key = buildCacheKey(CacheService.identityOf(item), scope);
       // SET key value EX ttl —— 覆盖既有条目并重置 TTL（upsert 语义）。
       pipeline.set(key, item.translatedText, 'EX', this.ttlSeconds);
     }

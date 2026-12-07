@@ -1,5 +1,5 @@
 // 划词翻译全链路 e2e 测试
-import { test, expect } from './fixtures';
+import { test, expect, seedExtensionStorage } from './fixtures';
 import {
   startMockServer,
   getLastRequestBody,
@@ -23,6 +23,35 @@ test.afterAll(async () => {
   await mockServer?.close();
 });
 
+test('键盘划词先告知接收方，取消不发送，Esc 恢复阅读焦点', async ({ context }) => {
+  resetRequestCount();
+  await seedExtensionStorage(context, [{ id: 'keyboard', name: 'Mock', type: 'llm', model: 'm', baseUrl: `${mockUrl}/v1` }], { activeProviderId: 'keyboard', defaultTargetLang: 'zh-CN' });
+  const page = await context.newPage();
+  await page.goto(testPageUrl);
+  const text = page.locator('#selectable');
+  await text.evaluate((p) => { p.tabIndex = 0; p.focus(); });
+  await text.selectText();
+  await page.keyboard.press('Shift');
+  const trigger = page.getByRole('button', { name: '翻译选中文本' });
+  await expect(trigger).toBeFocused();
+  page.once('dialog', async (dialog) => {
+    expect(dialog.message()).toContain(new URL(mockUrl).origin);
+    await dialog.dismiss();
+  });
+  await page.keyboard.press('Enter');
+  await expect(trigger).toHaveCount(0);
+  await expect(text).toBeFocused();
+  expect(getRequestCount('/v1/chat/completions')).toBe(0);
+  await page.keyboard.press('Shift');
+  await expect(trigger).toBeFocused();
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.keyboard.press('Enter');
+  await expect(page.frameLocator('.llm-translator-panel-frame').getByRole('status')).toContainText('你好');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.llm-translator-panel-frame')).toHaveCount(0);
+  await expect(text).toBeFocused();
+});
+
 test('划词后出现触发按钮,点击后浮层展示 mock 译文', async ({ context, extensionId }) => {
   // 1. 通过 options 页配置 mock server 为 LLM 提供方并启用
   const optionsPage = await context.newPage();
@@ -40,13 +69,16 @@ test('划词后出现触发按钮,点击后浮层展示 mock 译文', async ({ c
   await card.locator('input[placeholder="模型名"]').fill('mock-model');
 
   // 启用该提供方
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
 
   // 关闭 options 页
   await optionsPage.close();
 
   // 2. 打开测试页,选中 "Hello world"
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
 
   const selectable = page.locator('#selectable');
@@ -86,11 +118,14 @@ test('配置的默认目标语言生效,prompt 使用用户配置值', async ({ 
   await card.locator('input[placeholder="名称"]').fill('mock-lang');
   await card.getByTestId('base-url').fill(`${mockUrl}/v1/chat/completions`);
   await card.locator('input[placeholder="模型名"]').fill('mock-model');
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 
   // 2. 打开测试页,选中 "Hello world" 并翻译
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
   const selectable = page.locator('#selectable');
   await selectable.waitFor();
@@ -127,10 +162,13 @@ test('OpenAI Responses 使用 Base URL 连通并以 input 字段完成划词翻�
 
   await card.getByRole('button', { name: '测试连通' }).click();
   await expect(card.locator('.test-msg')).toContainText('✅', { timeout: 5_000 });
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
   const selectable = page.locator('#selectable');
   await selectable.waitFor();
@@ -194,11 +232,14 @@ test('microsoft 有 Key 源启用后,划词翻译落到官方端点并携带 reg
   // 填入 region
   await card.getByTestId('region').fill('eastus');
   // 启用该提供方
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 
   // 2. 打开测试页,选中 "Hello world" 并翻译
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
   const selectable = page.locator('#selectable');
   await selectable.waitFor();
@@ -243,11 +284,14 @@ test('anthropic 响应风格划词翻译落到 /v1/messages 并携带 x-api-key 
   await expect(card.locator('.test-msg')).toContainText('✅', { timeout: 5_000 });
 
   // 启用该提供方
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 
   // 2. 打开测试页,选中 "Hello world" 并翻译
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
   const selectable = page.locator('#selectable');
   await selectable.waitFor();
@@ -290,11 +334,14 @@ test('OpenAI 流式翻译浮层渐进渲染译文', async ({ context, extensionI
   await card.locator('input[placeholder="名称"]').fill('stream-mock');
   await card.getByTestId('base-url').fill(`${mockUrl}/v1/chat/completions`);
   await card.locator('input[placeholder="模型名"]').fill('mock-model');
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 
   // 2. 打开测试页,选中 "Hello world" 并翻译
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
   const selectable = page.locator('#selectable');
   await selectable.waitFor();
@@ -332,11 +379,14 @@ test('传统源(microsoft)划词翻译一次性返回译文', async ({ context, 
   await card.getByTestId('base-url').fill(`${mockUrl}/translate`);
   await card.locator('input[type="password"]').fill('test-ms-key');
   await card.getByTestId('region').fill('eastus');
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 
   // 2. 打开测试页,选中 "Hello world" 并翻译
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
   const selectable = page.locator('#selectable');
   await selectable.waitFor();
@@ -378,11 +428,14 @@ test('ollama 响应风格划词翻译落到 /api/chat 并返回 mock 译文', as
   await expect(card.locator('.test-msg')).toContainText('✅', { timeout: 5_000 });
 
   // 启用该提供方
+  await card.getByRole('button', { name: '保存', exact: true }).click();
   await card.getByRole('button', { name: '启用' }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
   await optionsPage.close();
 
   // 2. 打开测试页,选中 "Hello world" 并翻译
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(testPageUrl);
   const selectable = page.locator('#selectable');
   await selectable.waitFor();

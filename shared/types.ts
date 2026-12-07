@@ -1,5 +1,7 @@
 // 共享类型定义 — 脚本间通信与配置
 
+import type { UiLanguagePreference } from './i18n/locale';
+
 /** 源类型分类：LLM 类 / 传统翻译类 */
 export type ProviderCategory = 'llm' | 'traditional';
 
@@ -31,6 +33,8 @@ export interface ProviderConfig {
   /** Base URL（如 https://api.openai.com/v1 或 http://localhost:11434），调用时按协议补全端点路径。 */
   baseUrl: string;
   apiKey?: string;
+  /** Origin to which the stored credential belongs. */
+  apiKeyOrigin?: string;
   model: string;
   /** microsoft Azure Translator 区域（如 eastus、global）；有 Key 时携带 Ocp-Apim-Subscription-Region。google 不使用。缺省则不发送该 header。 */
   region?: string;
@@ -85,6 +89,14 @@ export interface TranslationCapabilities {
   batchStream: boolean;
 }
 
+/** Public full-page handle; credentials remain in the background context. */
+export interface FullpageSession extends TranslationCapabilities {
+  sessionId: string;
+  cacheScope: string;
+  targetLang: string;
+  recipient: string;
+}
+
 /** 一次 LLM 批量流式翻译请求。 */
 export interface BatchTranslateRequest {
   targetLang: string;
@@ -102,6 +114,8 @@ export interface BatchTranslateResult {
 export interface Settings {
   activeProviderId: string | null;
   defaultTargetLang: string;
+  /** Missing or 'auto' follows the browser's interface language. */
+  uiLanguage?: UiLanguagePreference;
   customPrompt?: string;
   /**
    * 翻译加速端点 URL；空串 / null / undefined 表示不使用加速（默认）。
@@ -111,6 +125,8 @@ export interface Settings {
    * 存量用户已存对象读出来没有该字段（undefined），读取侧需归一化。
    */
   accelEndpoint?: string | null;
+  /** Optional private relay credential, bound to the full normalized node address. */
+  accelCredential?: { endpoint: string; token: string };
   /** 加速范围：'builtin'（默认，仅免 Key 内置源）/ 'all'（所有翻译源）。 */
   accelScope?: 'builtin' | 'all';
 }
@@ -125,7 +141,10 @@ export interface ActiveSourcesResult {
 
 /** 消息通道类型 */
 export type Message =
-  | { type: 'translate'; payload: TranslateRequest }
+  | { type: 'translate'; payload: TranslateRequest; sessionId?: string }
+  | { type: 'start-fullpage-session' }
+  | { type: 'mutate-config'; payload: import('./storage').ConfigMutation }
+  | { type: 'get-recipient' }
   | { type: 'test-provider'; payload: ProviderConfig }
   | { type: 'get-settings' }
   | { type: 'get-providers' }
@@ -139,13 +158,11 @@ export type DisplayMode = 'replace' | 'bilingual';
 /**
  * background → content 命令通道（与上方 content → background 的 Message 联合分离，勿混用）
  * - fullpage-translate：右键菜单「全文翻译」触发，background 经 browser.tabs.sendMessage 下发给目标页 content script（t5 消费）。
- *   capabilities 随命令携带（active source 的批量流式支持），编排器无需再单独发起一次 IPC 查询；
- *   缺省时编排器回退到 get-translation-capabilities 查询（直接调 start() 的测试 / e2e 路径不受影响）。
+ *   The page starts a pinned background session only when beginning a new translation.
  */
 export type BackgroundCommand = {
   type: 'fullpage-translate';
   mode: DisplayMode;
-  capabilities?: TranslationCapabilities;
 };
 
 /** 流式翻译 chunk（增量译文片段） */
@@ -168,14 +185,14 @@ export interface AccelRequestOptions {
  * - background → content：chunk（增量译文）/ done（流结束）/ error（错误）
  */
 export type StreamPortMessage =
-  | { type: 'request'; text: string; targetLang: string; sourceLang?: string; accel?: AccelRequestOptions }
+  | { type: 'request'; text: string; targetLang: string; sourceLang?: string; accel?: AccelRequestOptions; recipient?: string }
   | { type: 'chunk'; deltaText: string }
   | { type: 'done'; result: TranslateResult }
   | { type: 'error'; result: TranslateResult };
 
 /** 全文 LLM 批量流式翻译的专用 Port 契约。 */
 export type BatchStreamPortMessage =
-  | { type: 'request'; requestId: string; targetLang: string; chunks: BatchTranslateChunk[] }
+  | { type: 'request'; requestId: string; sessionId?: string; targetLang: string; chunks: BatchTranslateChunk[] }
   | { type: 'chunk'; requestId: string; chunk: BatchTranslatedChunk }
   | { type: 'done'; requestId: string; missingChunkIds: string[] }
   | { type: 'error'; requestId: string; result: BatchTranslateResult };

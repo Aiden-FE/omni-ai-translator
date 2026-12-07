@@ -17,6 +17,7 @@
 // 所有时间参数可用 configureAccelScheduler 覆盖，仅供单测/调试，生产不调用。
 
 import { MAX_ITEMS_PER_REQUEST } from '@/services/relay/src/contracts';
+import type { AccelAddress } from './config';
 import {
   requestCommit,
   requestLookup,
@@ -87,8 +88,9 @@ interface EndpointState {
 
 const states = new Map<string, EndpointState>();
 
-function getState(endpoint: string): EndpointState {
-  const existing = states.get(endpoint);
+function getState(endpoint: AccelAddress): EndpointState {
+  const key = typeof endpoint === 'string' ? endpoint : JSON.stringify(endpoint);
+  const existing = states.get(key);
   if (existing !== undefined) return existing;
   const state: EndpointState = {
     queue: [],
@@ -100,7 +102,7 @@ function getState(endpoint: string): EndpointState {
     failures: 0,
     openUntil: 0,
   };
-  states.set(endpoint, state);
+  states.set(key, state);
   return state;
 }
 
@@ -139,7 +141,7 @@ function drainLookupQueue(state: EndpointState): void {
   settleAsMiss(pending);
 }
 
-function scheduleLookupFlush(state: EndpointState, endpoint: string, delay: number): void {
+function scheduleLookupFlush(state: EndpointState, endpoint: AccelAddress, delay: number): void {
   if (state.lookupTimer !== null || state.lookupInFlight) return;
   state.lookupTimer = setTimeout(() => {
     state.lookupTimer = null;
@@ -196,7 +198,7 @@ function noteSuccess(state: EndpointState): void {
   state.openUntil = 0;
 }
 
-async function flushLookup(state: EndpointState, endpoint: string): Promise<void> {
+async function flushLookup(state: EndpointState, endpoint: AccelAddress): Promise<void> {
   if (state.lookupInFlight) return;
   const batch = takeLookupBatch(state);
   if (batch.length === 0) return;
@@ -232,7 +234,7 @@ async function flushLookup(state: EndpointState, endpoint: string): Promise<void
 }
 
 /** 合并提交计划：已有更晚的定时器时，按需提前。 */
-function scheduleCommitFlush(state: EndpointState, endpoint: string, delay: number): void {
+function scheduleCommitFlush(state: EndpointState, endpoint: AccelAddress, delay: number): void {
   if (state.commitInFlight) return;
   if (state.commitTimer !== null) {
     if (delay > 0) return;
@@ -245,7 +247,7 @@ function scheduleCommitFlush(state: EndpointState, endpoint: string, delay: numb
   }, delay);
 }
 
-async function flushCommit(state: EndpointState, endpoint: string): Promise<void> {
+async function flushCommit(state: EndpointState, endpoint: AccelAddress): Promise<void> {
   if (state.commitInFlight) return;
   if (isCoolingDown(state)) {
     state.commitQueue.length = 0;
@@ -282,7 +284,7 @@ async function flushCommit(state: EndpointState, endpoint: string): Promise<void
  * - 冷却期 / 失败时立即解析为空数组，调用方无需等待即可走自己的翻译源
  */
 export function accelLookupBatched(
-  endpoint: string,
+  endpoint: AccelAddress,
   queries: AccelLookupQuery[],
   timeoutMs = DEFAULT_LOOKUP_TIMEOUT_MS,
 ): Promise<AccelHit[]> {
@@ -308,7 +310,7 @@ export function accelLookupBatched(
  * 批量存缓存（排队 + 合流 + 冷却）。
  * fire-and-forget：不返回 Promise，任何失败都在内部丢弃。
  */
-export function accelCommitQueued(endpoint: string, items: AccelCommitItem[]): void {
+export function accelCommitQueued(endpoint: AccelAddress, items: AccelCommitItem[]): void {
   if (items.length === 0) return;
   const state = getState(endpoint);
   if (isCoolingDown(state)) return;

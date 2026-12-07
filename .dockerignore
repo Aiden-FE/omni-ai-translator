@@ -14,6 +14,8 @@ services/relay/dist
 .worktrees
 .env
 .env.*
+secrets
+translate-token
 
 e2e
 docs

@@ -387,3 +387,10 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+.recipient-note {
+  margin: 0 14px 6px;
+  overflow-wrap: anywhere;
+  color: hsl(var(--muted-foreground));
+  font-size: 12px;
+}

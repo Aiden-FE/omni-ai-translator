@@ -254,16 +254,16 @@ describe('LLM Provider anthropic 响应风格', () => {
     expect(result.error).toContain('Failed to fetch');
   });
 
-  it('anthropic 风格响应 content 为空数组 → 返回空译文（不抛异常）', async () => {
+  it('拒绝没有译文的 Anthropic 响应', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
       json: async () => ({ content: [] }),
     }));
     const provider = createLLMProvider(makeOpenAIConfig({ responseStyle: 'anthropic' }));
-    const result = await provider.translate(baseReq);
+    const result = await provider.test();
     expect(result.translatedText).toBe('');
-    expect(result.errorType).toBeUndefined();
+    expect(result.error).toContain('未返回有效译文');
   });
 });
 

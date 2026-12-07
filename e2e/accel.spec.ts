@@ -159,6 +159,7 @@ test('全文批量部分命中 → 命中段零等待渲染，未命中段单独
   });
 
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(fullpageTestPageUrl);
   await page.locator('#para-1').waitFor();
   await page.evaluate(() => {
@@ -207,6 +208,7 @@ test('传统源全文翻译：逐段 lookup 被合批，不再每段打一次加
   } as Settings);
 
   const page = await context.newPage();
+  page.on('dialog', (dialog) => dialog.accept());
   await page.goto(fullpageTestPageUrl);
   await page.locator('#para-1').waitFor();
   await page.evaluate(() => {

@@ -386,6 +386,7 @@ export async function runBatchPool(
         port.onDisconnect.addListener(() => finish('disconnect'));
         port.postMessage({
           type: 'request',
+          ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
           requestId,
           targetLang: opts.targetLang,
           chunks: batch,

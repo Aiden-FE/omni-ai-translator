@@ -144,218 +144,54 @@
       <p class="sub">Omni AI Translator · 翻译加速服务（Relay）</p>
     </header>
 
-    <p class="meta">最后更新：2026-11-11 · 对应服务版本 v0.1.0</p>
+    <p class="meta">可信共享缓存与私有节点部署</p>
 
-    <blockquote>
-      加速节点是一个<strong>只缓存、不代理</strong>的译文缓存服务。插件在翻译前先向它查询缓存，
-      命中的直接展示；未命中的照常发往翻译接口，翻译完成后再把结果异步写回缓存。<br>
-      它<strong>永远拿不到你的 API Key</strong>，也从不代理翻译请求。
-    </blockquote>
-
-    <p>
-      <strong>项目方官方节点：</strong><code>https://translator.makabonka.com/api</code>。
-      自 v0.5.0 起，插件设置中的「官方加速节点」即指向该地址；下文的自建配置与它一致，
-      可以直接照抄。
-    </p>
-
-    <nav class="toc">
-      <strong>目录</strong>
-      <ol>
-        <li><a href="#what">它做什么，不做什么</a></li>
-        <li><a href="#quickstart">快速开始</a></li>
-        <li><a href="#proxy">部署在反向代理之后（务必读）</a></li>
-        <li><a href="#env">环境变量</a></li>
-        <li><a href="#plugin">在插件中配置</a></li>
-        <li><a href="#trust">信任模型：务必理解</a></li>
-        <li><a href="#api">HTTP API</a></li>
-        <li><a href="#ops">运维与排障</a></li>
-      </ol>
-    </nav>
-
-    <h2 id="what">1. 它做什么，不做什么</h2>
-    <table>
-      <thead><tr><th>会做</th><th>不会做</th></tr></thead>
-      <tbody>
-        <tr>
-          <td>按「原文 + 源语言 + 目标语言」缓存译文</td>
-          <td>不持有、不转发、不存储你的 API Key</td>
-        </tr>
-        <tr>
-          <td>被查询时返回命中的译文</td>
-          <td>不代理翻译请求，不代替翻译接口</td>
-        </tr>
-        <tr>
-          <td>接受匿名写入（upsert 覆盖）</td>
-          <td>不做用户身份认证——任何人都能读写</td>
-        </tr>
-        <tr>
-          <td>按真实客户端 IP 做基础限流</td>
-          <td>不记录原文与译文日志</td>
-        </tr>
-      </tbody>
-    </table>
-
-    <h2 id="quickstart">2. 快速开始</h2>
-    <p><strong>远端部署推荐：</strong>从 GHCR 拉取与 release 同 tag 的预构建镜像，不在服务器编译：</p>
-<pre><code>curl -fsSL https://raw.githubusercontent.com/Aiden-FE/omni-ai-translator/master/docker-compose.yml -o docker-compose.yml
-curl -fsSL https://raw.githubusercontent.com/Aiden-FE/omni-ai-translator/master/.env.example-compose -o .env
-
-# 编辑 .env，锁定与已发布 Release 一致的镜像 tag（示例）
-# RELAY_IMAGE=ghcr.io/aiden-fe/omni-relay:v0.5.1
-docker compose pull
-docker compose up -d</code></pre>
-    <p>
-      从 <code>v0.5.0</code> 起，GitHub Releases 页面可查看当前版本号；镜像同时提供完整 tag（<code>v0.5.1</code>）、
-      纯版本 tag（<code>0.5.1</code>）和正式版的 <code>latest</code>。
-    </p>
-    <p>也可以克隆仓库并从源码构建：</p>
-<pre><code>git clone https://github.com/Aiden-FE/omni-ai-translator.git
-cd omni-ai-translator
-cp .env.example-compose .env
-docker compose build relay
-docker compose up -d</code></pre>
-    <p>验证服务与缓存是否都就绪：</p>
-<pre><code>curl http://localhost:3000/healthz
-# {"status":"ok","version":"0.1.0","redis":"ok"}</code></pre>
-    <p>
-      <code>redis:"ok"</code> 表示容器和缓存都正常。若返回 <code>"redis":"down"</code> 且 HTTP 503，
-      说明 relay 起来了但 Redis 没通——检查 <code>docker compose logs redis</code>。
-    </p>
-    <p>本地开发或调试服务代码时，用 compose 启动真实 Redis，宿主运行 relay：</p>
-<pre><code>pnpm install
-docker compose -f docker-compose.dev.yml up -d redis
-REDIS_URL=redis://127.0.0.1:16379 pnpm --filter @omni/relay dev</code></pre>
-    <p class="muted">
-      Redis 默认映射到宿主 <code>16379</code>，避免与本机 Redis 冲突。停止并清理数据：
-      <code>docker compose -f docker-compose.dev.yml down --volumes</code>。
-    </p>
-
-    <h2 id="proxy">3. 部署在反向代理之后（务必读）</h2>
-    <blockquote class="notice">
-      <span class="danger">不配 <code>TRUST_PROXY</code> 会导致限流误伤。</span>
-      加速节点按<strong>真实客户端 IP</strong> 计桶限流。如果你把服务放在 nginx / Cloudflare /
-      Caddy 等反向代理后面，而没有开启 <code>TRUST_PROXY</code>，所有请求都会被算作来自
-      <code>127.0.0.1</code>，于是<strong>所有用户共用一个限流桶</strong>——用得多的用户会把其他人一起限流掉。
-    </blockquote>
-    <p>确认自己确实位于反向代理之后（查看访问日志里的来源地址不是客户端真实 IP），然后：</p>
-<pre><code># .env
-TRUST_PROXY=true
-docker compose up -d</code></pre>
-    <p class="muted">
-      反过来，如果端口直接暴露给客户端、前面没有任何代理，就保持 <code>TRUST_PROXY=false</code>——
-      此时客户端可以伪造 <code>X-Forwarded-For</code> 绕过限流。
-    </p>
-    <p>nginx 参考配置：</p>
-<pre><code>location / {
-    proxy_pass http://127.0.0.1:3000;
-    proxy_set_header Host              $host;
-    proxy_set_header X-Real-IP         $remote_addr;
-    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-}</code></pre>
-
-    <h2 id="env">4. 环境变量</h2>
-    <table>
-      <thead><tr><th>变量</th><th>默认值</th><th>说明</th></tr></thead>
-      <tbody>
-        <tr><td><code>PORT</code></td><td><code>3000</code></td><td>监听端口</td></tr>
-        <tr><td><code>REDIS_URL</code></td><td><code>redis://localhost:6379</code></td><td>Redis 连接串</td></tr>
-        <tr><td><code>CACHE_TTL_SECONDS</code></td><td><code>2592000</code>（30 天）</td><td>缓存条目过期时间</td></tr>
-        <tr><td><code>TRUST_PROXY</code></td><td><code>false</code></td><td>是否信任反向代理的 <code>X-Forwarded-For</code>；仅在确实位于代理之后时开启</td></tr>
-        <tr><td><code>RATE_LIMIT_WINDOW_SECONDS</code></td><td><code>60</code></td><td>限流窗口（秒）</td></tr>
-        <tr><td><code>RATE_LIMIT_LOOKUP</code></td><td><code>120</code></td><td>每窗口每 IP 的查询次数上限（宽松）</td></tr>
-        <tr><td><code>RATE_LIMIT_COMMIT</code></td><td><code>30</code></td><td>每窗口每 IP 的写入次数上限（严格——写才是成本大头）</td></tr>
-      </tbody>
-    </table>
-    <p class="muted">
-      限流阈值是防误伤的默认值，不是安全边界。若节点面向公网开放，建议在边缘层（Cloudflare 等）
-      再加一层规则。
-    </p>
-
-    <h2 id="plugin">5. 在插件中配置</h2>
-    <ol>
-      <li>打开插件设置页（点击扩展图标 → 右上角设置）。</li>
-      <li>在「翻译加速」区域选择<strong>自定义域名</strong>。</li>
-      <li>填入你的节点地址，例如 <code>https://accel.example.com</code>（不带结尾斜杠）。</li>
-      <li>点击<strong>测试连通</strong>，确认返回 <code>redis:"ok"</code>。</li>
-      <li>选择加速范围：默认<strong>仅免 Key 内置源</strong>；若希望自有源也走加速，改为「所有翻译源」。</li>
-    </ol>
-    <p class="muted">
-      加速默认<strong>关闭</strong>。启用是显式选择：原文会发往你所选的节点。
-    </p>
-
-    <h2 id="trust">6. 信任模型：务必理解</h2>
-    <blockquote class="notice">
-      <span class="danger">加速节点能看到你翻译的每一段原文，并且可以返回任意内容作为「译文」。</span>
-      服务没有任何机制能验证返回的译文是否被篡改——这是开放缓存模型的固有代价。
-    </blockquote>
+    <h2 id="what">加速模式</h2>
     <ul>
-      <li>插件在你首次配置第三方节点时会提示这一点；官方节点不提示。</li>
-      <li>你的<strong> API Key 不会发往加速节点</strong>，这是协议层保证的：节点只收原文和语言。</li>
-      <li>缓存是<strong>匿名读、匿名写</strong>：任何人都能覆盖既有译文。如果你自建，通常没有第三方来写你。</li>
-      <li>在插件里点<strong>重试</strong>会覆盖已有缓存条目——这是纠正错误译文的唯一途径。</li>
+      <li><strong>官方共享缓存。</strong>扩展在本机用公开目录筛选全文翻译条目。命中目录时，只向节点发送摘要，翻译后可提交候选译文。候选请求只留下短期计数信号。服务端达到需求阈值后，用运营者配置的可信翻译源独立重译并发布。查不到译文时，扩展照常直译。</li>
+      <li><strong>自建私有缓存。</strong>使用节点自己的 Bearer 令牌读取和写入。自定义节点会接收原文和译文。请在同一组织或受信任小组内共享令牌。</li>
     </ul>
 
-    <h2 id="api">7. HTTP API</h2>
-    <p>三个端点，路径带 <code>/v1</code> 前缀；契约只增字段不删字段，可向后兼容。</p>
+    <h2 id="quickstart">部署与迁移</h2>
+    <ol>
+      <li>使用同一版本的仓库配置和镜像。<code>RELAY_IMAGE</code> 填固定发布镜像的 digest。用 <code>docker compose build relay</code> 可从当前源码构建。</li>
+      <li>将随机 Redis 密码写入 <code>secrets/redis-password</code>，或通过 <code>REDIS_PASSWORD_FILE_ON_HOST</code> 指定主机上的文件。Redis 默认通过容器私网连接，Relay 默认只映射到宿主机回环。生产环境在外部网关终止 TLS。</li>
+      <li>在环境中启用所需模式后执行 <code>docker compose up -d</code>。通过 <code>http://127.0.0.1:3000/healthz</code> 核对健康状态。升级后旧匿名缓存随 TTL 到期，已安装的扩展需升级才能使用新版官方协议。</li>
+    </ol>
 
-    <h3>POST /v1/cache/lookup — 批量查缓存</h3>
-<pre><code>curl -X POST http://localhost:3000/v1/cache/lookup \
-  -H 'content-type: application/json' \
-  -d '{
-    "items": [
-      { "id": "a", "text": "Hello World", "targetLang": "zh" }
-    ]
-  }'</code></pre>
-<p>响应只包含命中的条目——未出现在 <code>hits</code> 里的 <code>id</code> 即未命中：</p>
-<pre><code>{ "hits": [ { "id": "a", "translatedText": "你好，世界" } ] }</code></pre>
+    <h2 id="proxy">可信网关</h2>
+    <p>只允许网关连接 Relay 源站。设置 <code>TRUSTED_PROXY_CIDRS</code> 为 Relay 实际看到的网关地址或网段。网关应丢弃公网客户端提交的转发头，并用已验证的连接来源重新生成它。公网入口开放官方 <code>/v2/cache/*</code>，私有 <code>/v1/cache/*</code> 建议放在独立节点或私网域名。建议对公网入口限制总并发和流量，并为健康检查限制来源。</p>
+    <p>旧配置 <code>TRUST_PROXY=true</code> 会使启动失败。部署到可信网关后，请按新字段配置。部署前验证公网无法访问源站或 Redis。</p>
 
-    <h3>POST /v1/cache/commit — 批量写入（upsert）</h3>
-<pre><code>curl -X POST http://localhost:3000/v1/cache/commit \
-  -H 'content-type: application/json' \
-  -d '{
-    "items": [
-      { "id": "a", "text": "Hello World", "targetLang": "zh",
-        "translatedText": "你好，世界" }
-    ]
-  }'
-# { "accepted": 1 }</code></pre>
-    <p>
-      写入是 <strong>upsert</strong>：同一条目再次提交会<strong>覆盖</strong>旧译文并重置 TTL。
-    </p>
-
-    <h3>GET /healthz — 健康检查</h3>
-<pre><code>{ "status": "ok", "version": "0.1.0", "redis": "ok" }</code></pre>
-
-    <h3>限制与容错</h3>
+    <h2 id="env">运行参数</h2>
     <table>
-      <thead><tr><th>项</th><th>行为</th></tr></thead>
+      <thead><tr><th>变量</th><th>用途</th></tr></thead>
       <tbody>
-        <tr><td>单次请求条数</td><td>最多 200 条，超出部分被忽略</td></tr>
-        <tr><td>单条原文长度</td><td>最多 5000 字符</td></tr>
-        <tr><td>非法单条</td><td>跳过该条，同批合法条目照常处理（不整批失败）</td></tr>
-        <tr><td>错误响应</td><td><code>{ "error": "..." }</code>，配合 4xx / 5xx 状态码</td></tr>
+        <tr><td><code>REDIS_PASSWORD_FILE_ON_HOST</code></td><td>Redis 凭据文件路径，默认 <code>./secrets/redis-password</code>。文件中的密码使用 16–128 位字母、数字、下划线或连字符。</td></tr>
+        <tr><td><code>PRIVATE_CACHE_TOKEN</code></td><td>启用私有读写的节点令牌。使用至少 32 字符的独立随机值，在扩展的自定义节点设置中保存。</td></tr>
+        <tr><td><code>PUBLIC_CACHE_CATALOG</code> / <code>PUBLIC_CACHE_CATALOG_FILE</code></td><td>互斥，前者是 JSON，后者是服务容器内的只读文件路径。条目为 <code>{"text":"Public example", "sourceLang":"en", "targetLang":"zh-CN"}</code>。省略源语言代表自动检测。只收录获得共享许可的原文，最多 5000 条。</td></tr>
+        <tr><td><code>PUBLIC_CACHE_TRANSLATOR_URL</code>、<code>PUBLIC_CACHE_TRANSLATOR_MODEL</code></td><td>运营者控制的 OpenAI Chat Completions 完整 HTTPS 端点和模型。使用项目侧凭据校验热门条目。</td></tr>
+        <tr><td><code>PUBLIC_CACHE_TRANSLATOR_TOKEN</code> / <code>PUBLIC_CACHE_TRANSLATOR_TOKEN_FILE</code></td><td>可信翻译端点的项目侧凭据，优先挂载只读密钥文件。</td></tr>
+        <tr><td><code>PUBLIC_CACHE_SOURCE_SECRET</code></td><td>为需求计数中的网络来源标识配置独立随机密钥。多实例共用该值。</td></tr>
+        <tr><td><code>PUBLIC_CACHE_LOOKUP_THRESHOLD</code>、<code>PUBLIC_CACHE_MAX_JOBS_PER_MINUTE</code></td><td>校验门槛默认 3 个网络来源。可信重译和授权回退共享发布预算，所有实例合计默认每分钟 4 次。</td></tr>
+        <tr><td><code>PUBLIC_CACHE_CONTRIBUTOR_TOKENS</code>、<code>PUBLIC_CACHE_CONTRIBUTOR_MAX_INFLIGHT</code></td><td>用逗号分隔受信任贡献者的独立令牌。模型重译失败后的 120 秒内，可在本实例在途请求数不超过阈值时采纳授权贡献，默认阈值 4，贡献译文最多保留 24 小时。</td></tr>
       </tbody>
     </table>
-    <p class="muted">
-      缓存身份 = 规范化原文（NFKC + 去首尾空白 + 折叠连续空白）+ 源语言 + 目标语言，
-      再取 sha256。规范化与哈希都在服务端完成，客户端不参与。
-    </p>
+    <p>公开目录和可信翻译源默认留空。部署官方节点时，通过受控的配置分发流程提供目录，并在所有副本使用一致的上游、模型及连接配置。候选和需求信号保留一小时，已发布结果由缓存 TTL 控制。</p>
 
-    <h2 id="ops">8. 运维与排障</h2>
-    <table>
-      <thead><tr><th>现象</th><th>原因与处理</th></tr></thead>
-      <tbody>
-        <tr><td><code>healthz</code> 返回 <code>redis:"down"</code></td><td>Redis 未就绪或连不上。检查 <code>docker compose logs redis</code> 与 <code>REDIS_URL</code>。</td></tr>
-        <tr><td>多人同时被限流（429）</td><td>大概率是没设 <code>TRUST_PROXY=true</code>，所有流量共用一个桶。回看<a href="#proxy">第 3 节</a>。</td></tr>
-        <tr><td>命中率很低</td><td>缓存按「原文 + 语言」精确匹配。页面内容差异大、或目标语言频繁切换时命中率天然低。</td></tr>
-        <tr><td>译文不更新</td><td>该条目已被缓存。用插件的重试功能覆盖，或等待 TTL（默认 30 天）过期。</td></tr>
-        <tr><td>内存持续增长</td><td>确认 Redis 使用了 <code>maxmemory</code> + <code>allkeys-lru</code>（compose 已默认配置）。</td></tr>
-      </tbody>
-    </table>
-    <p>查看日志：</p>
-<pre><code>docker compose logs -f relay</code></pre>
-    <p class="muted">服务只记录条数与命中数，不记录原文和译文。</p>
+    <h2 id="plugin">在扩展中配置</h2>
+    <p>官方模式只参与全文翻译。使用自建私有节点时，在设置页填写自定义地址并确认，保存节点令牌，再点「测试连通」。凭据与完整节点地址绑定，HTTPS 或本机回环地址可用。翻译源的 API Key 仍由扩展直接发送给所配置的翻译服务。</p>
+
+    <h2 id="api">HTTP 接口</h2>
+    <ul>
+      <li><code>GET /v2/cache/catalog</code> 返回允许共享的摘要列表。</li>
+      <li><code>POST /v2/cache/lookup</code> 接收关联 ID 和摘要，仅返回可信发布结果。</li>
+      <li><code>POST /v2/cache/contribute</code> 接收关联 ID、摘要及候选译文。响应中的 <code>accepted</code> 表示已记录候选信号。</li>
+      <li><code>POST /v1/cache/lookup</code> 与 <code>POST /v1/cache/commit</code> 为私有接口，使用 <code>Authorization: Bearer …</code>。仅在配置私有令牌时启用。</li>
+    </ul>
+
+    <h2 id="ops">运维检查</h2>
+    <p>用合成内容验证旧版调用无法访问私有接口、官方请求只读到已发布内容、目录之外的正文继续直译。查看超时、拒绝请求量、候选转发布比例、已发布命中率和可信重译开销。网关日志、监控和错误跟踪中应排除正文、译文及授权头。</p>
 
     <footer>
       <p>

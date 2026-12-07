@@ -9,7 +9,7 @@
 
 import { collectSegments, collectSemanticSegments } from './segmenter';
 import { runPool, retrySegments } from './translate-pool';
-import { runBatchPool, retryBatchSegments } from './batch-pool';
+import { createBatchRequestGate, runBatchPool, retryBatchSegments } from './batch-pool';
 import type { ChunkerMode } from './chunker';
 import type {
   SegmentRecord,
@@ -21,6 +21,7 @@ import type {
 export interface StrategyContext {
   targetLang: string;
   generation: number;
+  sessionId?: string;
   isActive: () => boolean;
   onSettled: (seg: SegmentRecord) => void;
 }
@@ -61,6 +62,7 @@ export function createLlmBatchStrategy(
     enqueue: async (segs, ctx) => {
       await runBatchPool(segs, {
         targetLang: ctx.targetLang,
+        sessionId: ctx.sessionId,
         concurrency: DEFAULT_CONCURRENCY,
         cache: semanticCache,
         requestGate,
@@ -71,6 +73,7 @@ export function createLlmBatchStrategy(
     retry: async (segs, ctx) => {
       await retryBatchSegments(segs, {
         targetLang: ctx.targetLang,
+        sessionId: ctx.sessionId,
         concurrency: DEFAULT_CONCURRENCY,
         cache: semanticCache,
         requestGate,
@@ -84,21 +87,24 @@ export function createLlmBatchStrategy(
 export interface TraditionalStrategyOptions {
   /** 平铺译文缓存（会话级；恢复原文后保留）。 */
   cache: Map<string, string>;
+  requestGate?: BatchRequestGate;
 }
 
 /** 传统源（google / microsoft）平铺并发池路径。 */
 export function createTraditionalStrategy(
   options: TraditionalStrategyOptions,
 ): TranslationStrategy {
-  const { cache } = options;
+  const { cache, requestGate = createBatchRequestGate() } = options;
   return {
     chunkerMode: 'flat',
     collectFor: (node) => collectSegments(node),
     enqueue: async (segs, ctx) => {
       await runPool(segs, {
         targetLang: ctx.targetLang,
+        sessionId: ctx.sessionId,
         concurrency: DEFAULT_CONCURRENCY,
         cache,
+        requestGate,
         onSettled: ctx.onSettled,
         isActive: ctx.isActive,
       });
@@ -106,8 +112,10 @@ export function createTraditionalStrategy(
     retry: async (segs, ctx) => {
       await retrySegments(segs, {
         targetLang: ctx.targetLang,
+        sessionId: ctx.sessionId,
         concurrency: DEFAULT_CONCURRENCY,
         cache,
+        requestGate,
         onSettled: ctx.onSettled,
         isActive: ctx.isActive,
       });
@@ -131,5 +139,5 @@ export function pickStrategy(
         semanticCache: deps.semanticCache,
         requestGate: deps.requestGate,
       })
-    : createTraditionalStrategy({ cache: deps.cache });
+    : createTraditionalStrategy({ cache: deps.cache, requestGate: deps.requestGate });
 }

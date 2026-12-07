@@ -126,8 +126,8 @@ export async function discoverSegments(opts: DiscoverOptions): Promise<number> {
       || elapsed >= scheduler.budgetMs;
     if (!needFlush) return;
     await flushBuffer();
-    tickStart = now();
     await scheduler.yield();
+    tickStart = now();
     await checkActiveOrAbort();
   }
 

@@ -289,7 +289,7 @@ describe('reduceWorkbench — 流式迁移(就绪 → 流式 → 完成 / 停止
     expect(reduceWorkbench(streaming, { type: 'edit-text', text: '篡改' })).toBe(streaming);
   });
 
-  it('停止后可继续编辑原文并重新翻译(部分译文保留直至新一轮开始)', () => {
+  it('停止后可继续编辑原文并重新翻译(编辑即清除部分译文)', () => {
     const stopped = reduceWorkbench(
       reduceWorkbench(streamingState(), { type: 'stream-chunk', deltaText: '你好' }),
       { type: 'stream-stop' },
@@ -297,22 +297,23 @@ describe('reduceWorkbench — 流式迁移(就绪 → 流式 → 完成 / 停止
     const edited = reduceWorkbench(stopped, { type: 'edit-text', text: 'hello world' });
     expect(edited.inputPhase).toBe('ready');
     expect(edited.sourceText).toBe('hello world');
-    expect(edited.outputPhase).toBe('stopped');
-    expect(edited.translatedText).toBe('你好');
+    expect(edited.outputPhase).toBe('idle');
+    expect(edited.translatedText).toBe('');
 
     const restarted = reduceWorkbench(edited, { type: 'stream-start' });
     expect(restarted.outputPhase).toBe('streaming');
     expect(restarted.translatedText).toBe('');
   });
 
-  it('edit-text 不清除已有译文(完成态修改原文后可再次翻译)', () => {
+  it('编辑原文或改变目标语言后清除上次译文', () => {
     const done = reduceWorkbench(streamingState(), {
       type: 'stream-done',
       result: { translatedText: '你好' },
     });
     const next = reduceWorkbench(done, { type: 'edit-text', text: 'hello world' });
-    expect(next.translatedText).toBe('你好');
-    expect(next.outputPhase).toBe('success');
+    expect(next.translatedText).toBe('');
+    expect(next.outputPhase).toBe('idle');
+    expect(reduceWorkbench(done, { type: 'target-changed' })).toMatchObject({ sourceText: done.sourceText, translatedText: '', outputPhase: 'idle' });
   });
 });
 

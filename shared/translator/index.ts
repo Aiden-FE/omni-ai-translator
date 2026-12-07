@@ -14,7 +14,8 @@ import type {
   TranslateRequest,
   TranslateResult,
 } from '@/shared/types';
-import { getProviders, getSettings, setSettings } from '@/shared/storage';
+import { applyConfigMutation, getProviders, getSettings } from '@/shared/storage';
+import { bindProviderCredential, describeRecipient } from '@/shared/recipient';
 import {
   accelCommitQueued,
   accelLookupBatched,
@@ -24,6 +25,7 @@ import {
   newAccelId,
   type AccelLookupQuery,
 } from '@/shared/accel';
+import { accelAddressFor, OFFICIAL_ACCEL_ENDPOINT, type AccelAddress } from '@/shared/accel/config';
 import { MAX_ITEMS_PER_REQUEST } from '@/services/relay/src/contracts';
 import { createProvider } from './registry';
 import { errorTypeMessage } from './error';
@@ -38,18 +40,18 @@ import {
  * 一次读出「生效源 + 设置」。加速裁决与 provider 创建共用同一次存储读取，
  * 避免两条路径读到不同的快照。
  */
-async function resolveTarget(): Promise<{ config: ProviderConfig | null; settings: Settings }> {
+export interface TranslationTargetSnapshot {
+  config: ProviderConfig | null;
+  settings: Settings;
+}
+
+export async function captureTranslationTarget(): Promise<TranslationTargetSnapshot> {
   const [settings, providers] = await Promise.all([getSettings(), getProviders()]);
   const activeId = settings.activeProviderId ?? DEFAULT_ACTIVE_SOURCE_ID;
   const config = providers.find((provider) => provider.id === activeId)
     ?? getBuiltinSourceById(activeId)
     ?? null;
   return { config, settings };
-}
-
-/** Resolves the active user or builtin provider consistently for every translation entry point. */
-async function resolveActiveProviderConfig(): Promise<ProviderConfig | null> {
-  return (await resolveTarget()).config;
 }
 
 /**
@@ -59,15 +61,17 @@ async function resolveActiveProviderConfig(): Promise<ProviderConfig | null> {
 function resolveAccelEndpoint(
   settings: Settings,
   config: ProviderConfig | null,
-): string | null {
+  pageTranslation: boolean,
+): AccelAddress | null {
   const { endpoint, scope } = deriveAccelSettings(settings);
+  if (endpoint === null || (endpoint === OFFICIAL_ACCEL_ENDPOINT && !pageTranslation)) return null;
   const eligible = isAccelEligible({
     endpoint,
     scope,
     activeConfig: config,
     customPrompt: settings.customPrompt,
   });
-  return eligible ? endpoint : null;
+  return eligible ? accelAddressFor(settings, endpoint) : null;
 }
 
 /**
@@ -75,7 +79,7 @@ function resolveAccelEndpoint(
  * `skipLookup` 为真时直接跳过（「重试」语义，见 AccelRequestOptions）。
  */
 async function accelLookupText(
-  endpoint: string,
+  endpoint: AccelAddress,
   req: TranslateRequest,
   options?: AccelRequestOptions,
 ): Promise<string | null> {
@@ -103,7 +107,7 @@ function chunkAccelId(chunkId: string, partId: number, sliceIndex: number): stri
  * lookup 按 ≤200 条一组分批（服务端契约上限）。
  */
 async function accelLookupChunks(
-  endpoint: string,
+  endpoint: AccelAddress,
   chunks: BatchTranslateChunk[],
   targetLang: string,
 ): Promise<{
@@ -158,7 +162,7 @@ async function accelLookupChunks(
  * 译文里只有 partId/sliceIndex，需要 `sourceTexts` 提供原文才能构成缓存身份。
  */
 function commitTranslatedChunk(
-  endpoint: string,
+  endpoint: AccelAddress,
   chunk: BatchTranslatedChunk,
   targetLang: string,
   sourceTexts: Map<string, string>,
@@ -185,7 +189,7 @@ function buildSourceTextIndex(chunks: BatchTranslateChunk[]): Map<string, string
 }
 
 /** 单条存缓存（fire-and-forget）。 */
-function commitAccelText(endpoint: string, req: TranslateRequest, translatedText: string): void {
+function commitAccelText(endpoint: AccelAddress, req: TranslateRequest, translatedText: string): void {
   accelCommitQueued(endpoint, [
     {
       id: newAccelId(),
@@ -231,8 +235,10 @@ async function translateWithDefaultFallback(
 export async function translateWithAdapter(
   req: TranslateRequest,
   accelOptions?: AccelRequestOptions,
+  target?: TranslationTargetSnapshot,
+  signal?: AbortSignal,
 ): Promise<TranslateResult> {
-  const { config, settings } = await resolveTarget();
+  const { config, settings } = target ?? await captureTranslationTarget();
 
   if (!config) {
     return {
@@ -242,13 +248,13 @@ export async function translateWithAdapter(
     };
   }
 
-  const accelEndpoint = resolveAccelEndpoint(settings, config);
+  const accelEndpoint = resolveAccelEndpoint(settings, config, target !== undefined);
   if (accelEndpoint) {
     const cached = await accelLookupText(accelEndpoint, req, accelOptions);
     if (cached !== null) return { translatedText: cached };
   }
 
-  const result = await translateWithDefaultFallback(config, req);
+  const result = await translateWithDefaultFallback(config, req, signal);
   // 仅成功且有译文时提交缓存；失败译文不入缓存。
   if (accelEndpoint && !result.error && result.translatedText) {
     commitAccelText(accelEndpoint, req, result.translatedText);
@@ -268,8 +274,12 @@ export async function translateWithAdapterStream(
   onChunk: (chunk: TranslateChunk) => void,
   signal?: AbortSignal,
   accelOptions?: AccelRequestOptions,
+  expectedRecipient?: string,
 ): Promise<TranslateResult> {
-  const { config, settings } = await resolveTarget();
+  const { config, settings } = await captureTranslationTarget();
+  if (expectedRecipient !== undefined && expectedRecipient !== describeRecipient(settings, config)) {
+    return { translatedText: '', error: '翻译接收方已变更，请确认后重试' };
+  }
 
   if (!config) {
     return {
@@ -279,7 +289,7 @@ export async function translateWithAdapterStream(
     };
   }
 
-  const accelEndpoint = resolveAccelEndpoint(settings, config);
+  const accelEndpoint = resolveAccelEndpoint(settings, config, false);
 
   // 缓存命中：整段译文一次性推送，不模拟流式（CONTEXT.md §3.13）。
   if (accelEndpoint) {
@@ -314,10 +324,11 @@ export async function translateWithAdapterStream(
 
 /** Reports only the active source capability required by the full-page orchestrator. */
 export async function getTranslationCapabilities(): Promise<TranslationCapabilities> {
-  const config = await resolveActiveProviderConfig();
-  if (!config) return { batchStream: false };
+  return capabilitiesForTarget(await captureTranslationTarget());
+}
 
-  return { batchStream: Boolean(createProvider(config).translateBatchStream) };
+export function capabilitiesForTarget({ config }: TranslationTargetSnapshot): TranslationCapabilities {
+  return { batchStream: config !== null && Boolean(createProvider(config).translateBatchStream) };
 }
 
 /**
@@ -327,9 +338,11 @@ export async function getTranslationCapabilities(): Promise<TranslationCapabilit
 export async function translateBatchWithAdapterStream(
   req: BatchTranslateRequest,
   onChunk: (chunk: BatchTranslatedChunk) => void,
+  target?: TranslationTargetSnapshot,
+  signal?: AbortSignal,
 ): Promise<BatchTranslateResult> {
   const missingChunkIds = req.chunks.map((chunk) => chunk.chunkId);
-  const { config, settings } = await resolveTarget();
+  const { config, settings } = target ?? await captureTranslationTarget();
 
   if (!config) {
     return {
@@ -353,7 +366,7 @@ export async function translateBatchWithAdapterStream(
   // 但只有 chunk 的**全部** part 都命中才整块短路。原因在池侧：
   // validateTranslatedChunk 要求返回的 parts 数量与请求完全一致（整段全有或全无），
   // 部分命中若只回部分 parts 会被判为非法而丢弃，导致该段永不 settle。
-  const accelEndpoint = resolveAccelEndpoint(settings, config);
+  const accelEndpoint = resolveAccelEndpoint(settings, config, target !== undefined);
   if (accelEndpoint) {
     const { hitsByChunkId, missChunks } = await accelLookupChunks(
       accelEndpoint,
@@ -371,17 +384,24 @@ export async function translateBatchWithAdapterStream(
     if (missChunks.length === 0) return { missingChunkIds: [] };
 
     const sourceTexts = buildSourceTextIndex(missChunks);
+    const completedChunks: BatchTranslatedChunk[] = [];
     const result = await provider.translateBatchStream(
       { targetLang: req.targetLang, chunks: missChunks },
       (chunk) => {
         onChunk(chunk);
-        commitTranslatedChunk(accelEndpoint, chunk, req.targetLang, sourceTexts);
+        completedChunks.push(chunk);
       },
+      signal,
     );
+    if (!result.error && !signal?.aborted) {
+      for (const chunk of completedChunks) {
+        commitTranslatedChunk(accelEndpoint, chunk, req.targetLang, sourceTexts);
+      }
+    }
     return result;
   }
 
-  return provider.translateBatchStream(req, onChunk);
+  return provider.translateBatchStream(req, onChunk, signal);
 }
 
 /**
@@ -392,8 +412,12 @@ export async function testWithAdapter(config: ProviderConfig): Promise<Translate
   if (config.id === DEFAULT_ACTIVE_SOURCE_ID) {
     return translateWithDefaultFallback(config, { text: 'hello', targetLang: '中文' });
   }
-  const provider = createProvider(config);
-  return provider.test();
+  const provider = createProvider(bindProviderCredential(config));
+  const result = await provider.test();
+  if (!result.error && !result.translatedText.trim()) {
+    return { translatedText: '', error: '未返回有效译文，请检查接口协议和模型', errorType: 'unreachable' };
+  }
+  return result;
 }
 
 /**
@@ -417,6 +441,5 @@ export async function getActiveSources(): Promise<ActiveSourcesResult> {
  * 仅写入 settings.activeProviderId，不校验 id 是否存在（由调用方保证）。
  */
 export async function setActiveSource(id: string): Promise<void> {
-  const settings = await getSettings();
-  await setSettings({ ...settings, activeProviderId: id });
+  await applyConfigMutation({ kind: 'activate', id });
 }

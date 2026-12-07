@@ -30,13 +30,22 @@ async function launchContext(browserName: 'chromium' | 'firefox' | 'edge'): Prom
 export const test = base.extend<{
   context: BrowserContext;
   extensionId: string;
+  uiLanguageFixture: 'zh-CN' | 'auto';
 }>({
-  context: async ({}, use) => {
+  uiLanguageFixture: ['zh-CN', { option: true }],
+  context: async ({ uiLanguageFixture }, use) => {
     // 从 PLAYWRIGHT_BROWSER 拿当前通道;未设时走 chromium。
     const browserName = (process.env.PLAYWRIGHT_BROWSER as 'chromium' | 'firefox' | 'edge') || 'chromium';
     const context = await launchContext(browserName);
-    await use(context);
-    await context.close();
+    try {
+      // Existing scenarios assert Chinese UI copy. The locale scenario starts with untouched settings.
+      if (browserName !== 'firefox' && uiLanguageFixture === 'zh-CN') {
+        await seedExtensionStorage(context, [], { activeProviderId: null, defaultTargetLang: '', uiLanguage: uiLanguageFixture });
+      }
+      await use(context);
+    } finally {
+      await context.close();
+    }
   },
   extensionId: async ({ context }, use) => {
     // 从 service worker URL 提取扩展 ID(Firefox MV2 走 background script 路径,需兼容。)
@@ -93,7 +102,7 @@ export async function seedExtensionStorage(
   const payload: Record<string, unknown> = {
     'llm_translator:providers': providers,
   };
-  if (settings) payload['llm_translator:settings'] = settings;
+  if (settings) payload['llm_translator:settings'] = { uiLanguage: 'zh-CN', ...settings };
 
   const worker = await getBackgroundServiceWorker(context);
   await worker.evaluate(async (data) => {

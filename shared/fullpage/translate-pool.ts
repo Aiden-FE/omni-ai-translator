@@ -205,9 +205,13 @@ export async function runPool(
 
     // 调用 background 翻译通道（复用现有 translate 通道，逐段非流式）
     let result: TranslateResult;
+    const slot = opts.requestGate?.acquire();
+    const release = typeof slot === 'function' ? slot : await slot;
     try {
+      if (shouldStop()) return;
       result = await browser.runtime.sendMessage({
         type: 'translate',
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
         payload: {
           text: seg.originalText,
           targetLang,
@@ -220,6 +224,8 @@ export async function runPool(
         error: err instanceof Error ? err.message : String(err),
         errorType: 'network',
       };
+    } finally {
+      release?.();
     }
 
     // 检查 result.error（不是 reject，而是返回体中的 error 字段）

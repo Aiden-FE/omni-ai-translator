@@ -77,6 +77,24 @@ const CODE_INDEX = new Map<string, LanguageEntry>(
   LANGUAGE_CATALOG.map((entry) => [entry.code.toLowerCase(), entry]),
 );
 
+/** Resolve a saved preference, including display names written before the catalog used codes. */
+export function findConfiguredLanguage(value: string | null | undefined): LanguageEntry | undefined {
+  if (!value?.trim()) return undefined;
+  const name = value.trim().toLowerCase();
+  return findLanguageByCode(name)
+    ?? LANGUAGE_CATALOG.find((entry) => entry.nativeName.toLowerCase() === name || entry.zhName.toLowerCase() === name)
+    ?? (name === '中文' ? CODE_INDEX.get('zh-cn') : undefined)
+    ?? resolveChineseLocale(name);
+}
+
+function resolveChineseLocale(tag: string): LanguageEntry | undefined {
+  const [language, ...subtags] = tag.split('-');
+  if (language !== 'zh') return undefined;
+  const traditional = subtags.includes('hant') || (!subtags.includes('hans')
+    && subtags.some((part) => part === 'tw' || part === 'hk' || part === 'mo'));
+  return CODE_INDEX.get(traditional ? 'zh-tw' : 'zh-cn');
+}
+
 /** 按语言代码查找目录条目（大小写不敏感）；未收录返回 undefined */
 export function findLanguageByCode(code: string): LanguageEntry | undefined {
   return CODE_INDEX.get(code.trim().toLowerCase());
@@ -109,12 +127,12 @@ export function resolveInitialTargetLang(
   defaultTargetLang: string | undefined | null,
   browserLanguage: string,
 ): LanguageEntry {
-  const configured = defaultTargetLang ? findLanguageByCode(defaultTargetLang) : undefined;
+  const configured = findConfiguredLanguage(defaultTargetLang);
   if (configured) return configured;
 
   const lang = browserLanguage.trim().toLowerCase();
   if (lang) {
-    const exact = CODE_INDEX.get(lang);
+    const exact = CODE_INDEX.get(lang) ?? resolveChineseLocale(lang);
     if (exact) return exact;
     const primary = CODE_INDEX.get(lang.split('-')[0]);
     if (primary) return primary;

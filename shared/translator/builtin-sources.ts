@@ -3,6 +3,7 @@
 // 本模块定义内置源配置与默认生效源 ID，供适配层路由与 getActiveSources 合并返回。
 // 语义：UI 将内置源作为一个「免 Key 兜底」暴露，内部按 Microsoft → Google 顺序回退。
 import type { ProviderConfig } from '@/shared/types';
+import type { UiLocale } from '@/shared/i18n/locale';
 
 /**
  * 内置免 Key 翻译源端点常量（非官方公共端点，不可编辑）
@@ -62,4 +63,12 @@ export function getBuiltinSourceById(id: string): ProviderConfig | undefined {
  */
 export function isBuiltinSourceId(id: string): boolean {
   return BUILTIN_FREE_SOURCES.some((s) => s.id === id);
+}
+
+export function getProviderDisplayName(provider: ProviderConfig, locale: UiLocale): string {
+  if (locale === 'en') {
+    if (provider.id === DEFAULT_ACTIVE_SOURCE_ID) return 'Microsoft Translator (free)';
+    if (provider.id === DEFAULT_FALLBACK_SOURCE_ID) return 'Google Translate (free)';
+  }
+  return provider.name;
 }

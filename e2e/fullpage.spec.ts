@@ -117,7 +117,9 @@ async function configureMockProvider(context: BrowserContext, extensionId: strin
   await card.locator('input[placeholder="模型名"]').fill('mock-model');
 
   // 启用该提供方(排他:成为唯一 active source)
-  await card.getByRole('button', { name: '启用' }).click();
+  await card.getByRole('button', { name: '保存', exact: true }).click();
+  await card.getByRole('button', { name: '启用', exact: true }).click();
+  await expect(card.getByRole('button', { name: '切换到公共源' })).toBeVisible();
 
   await optionsPage.close();
 }
@@ -130,6 +132,7 @@ async function openTestPage(context: BrowserContext): Promise<Page> {
 /** 新开指定 URL 测试页并等待关键锚点渲染(支持视口优先调度专用 fixture) */
 async function openTestPageUrl(context: BrowserContext, url: string): Promise<Page> {
   const page = await context.newPage();
+  page.on('dialog', async (dialog) => { await dialog.accept(); });
   await page.goto(url);
   await page.locator('#in-1, #para-1').first().waitFor();
   return page;
@@ -220,6 +223,35 @@ async function waitForReplaceSettled(page: Page): Promise<void> {
   await expect(page.locator('footer')).toHaveText(MOCK_TRANSLATION, { timeout: 15_000 });
   await expect(page.locator('#add-paragraph')).toHaveText(MOCK_TRANSLATION, { timeout: 15_000 });
 }
+
+test('当前全文会话在切换来源后继续翻译新增正文并排除初始和新增草稿', async ({ context, extensionId }) => {
+  await configureMockProvider(context, extensionId);
+  const page = await openTestPage(context);
+  await page.locator('main').evaluate((main) => {
+    main.insertAdjacentHTML('beforeend', '<div id="editor" contenteditable="true"><p>Fixture unsent draft</p></div>');
+  });
+  await triggerFullpageTranslate(context, 'replace');
+  await waitForReplaceSettled(page);
+  const worker = context.serviceWorkers().find((w) => w.url().includes('background'))!;
+  await worker.evaluate(async (localUrl) => {
+    // A different protocol and target language make a fresh config lookup observable.
+    await chrome.storage.local.set({
+      'llm_translator:providers': [{ id: 'changed', name: 'Local alternate', type: 'google',
+        model: '', baseUrl: localUrl, apiKeyOrigin: new URL(localUrl).origin, apiKey: 'local-fixture' }],
+      'llm_translator:settings': { activeProviderId: 'changed', defaultTargetLang: 'it', uiLanguage: 'zh-CN' },
+    });
+  }, mockUrl);
+  await page.locator('#editor').evaluate((el) => {
+    el.insertAdjacentHTML('beforeend', '<p>Fixture appended draft</p>');
+    el.insertAdjacentHTML('afterend', '<p id="added-public">Fixture appended article</p>');
+  });
+  await expect(page.locator('#added-public')).toHaveText(MOCK_TRANSLATION);
+  await expect(page.locator('#editor')).toHaveText('Fixture unsent draftFixture appended draft');
+  const texts = getCapturedBatchRequests().flatMap((r) => r.chunks.flatMap((chunk) => chunk.parts.map((part) => part.text)));
+  expect(texts).toContain('Fixture appended article');
+  expect(texts).not.toContain('Fixture unsent draft');
+  expect(texts).not.toContain('Fixture appended draft');
+});
 
 test('替换模式触发全文翻译,段落渐进渲染', async ({ context, extensionId }) => {
   await configureMockProvider(context, extensionId);

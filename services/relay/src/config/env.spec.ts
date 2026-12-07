@@ -2,9 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_TTL_SECONDS, EnvParseError, loadEnv } from './env.js';
 
 describe('loadEnv', () => {
-  it('全缺省时返回默认值', () => {
-    const env = loadEnv({});
-    expect(env).toMatchObject({
+  it('defaults to no proxies and bounded local Redis', () => {
+    expect(loadEnv({})).toMatchObject({
       port: 3000,
       redisUrl: 'redis://localhost:6379',
       ttlSeconds: DEFAULT_TTL_SECONDS,
@@ -12,29 +11,29 @@ describe('loadEnv', () => {
       lookupLimit: 120,
       commitLimit: 30,
       rateLimitWindowSeconds: 60,
+      redisCommandTimeoutMs: 750,
     });
   });
 
-  it('TRUST_PROXY 接受多种真值/假值写法', () => {
-    for (const v of ['1', 'true', 'yes', 'on', 'TRUE']) {
-      expect(loadEnv({ TRUST_PROXY: v }).trustProxy).toBe(true);
+  it('trusts only explicitly configured IPs or CIDRs', () => {
+    expect(loadEnv({ TRUSTED_PROXY_CIDRS: '192.0.2.1, 2001:db8::/64' }).trustProxy)
+      .toEqual(['192.0.2.1', '2001:db8::/64']);
+    for (const value of ['0.0.0.0/0', '::/0', 'proxy.example', '192.0.2.1/33', '127.0.0.1,']) {
+      expect(() => loadEnv({ TRUSTED_PROXY_CIDRS: value })).toThrow(EnvParseError);
     }
-    for (const v of ['0', 'false', 'no', 'off']) {
-      expect(loadEnv({ TRUST_PROXY: v }).trustProxy).toBe(false);
+  });
+
+  it('rejects any legacy setting that would enable broad proxy trust', () => {
+    for (const value of ['1', 'true', 'yes', 'on', 'maybe']) {
+      expect(() => loadEnv({ TRUST_PROXY: value })).toThrow(EnvParseError);
     }
+    expect(loadEnv({ TRUST_PROXY: 'false' }).trustProxy).toBe(false);
   });
 
-  it('TRUST_PROXY 非法值抛错', () => {
-    expect(() => loadEnv({ TRUST_PROXY: 'maybe' })).toThrow(EnvParseError);
-  });
-
-  it('整数参数非法时抛错', () => {
-    expect(() => loadEnv({ PORT: 'abc' })).toThrow(EnvParseError);
-    expect(() => loadEnv({ PORT: '0' })).toThrow(EnvParseError);
-  });
-
-  it('REDIS_URL trim 后生效，空串回退默认', () => {
-    expect(loadEnv({ REDIS_URL: ' redis://h:6379 ' }).redisUrl).toBe('redis://h:6379');
-    expect(loadEnv({ REDIS_URL: '' }).redisUrl).toBe('redis://localhost:6379');
+  it('rejects invalid numeric budgets, ports, and non-Redis URLs', () => {
+    for (const input of [{ PORT: '65536' }, { REDIS_COMMAND_TIMEOUT_MS: '0' }, { REDIS_URL: 'http://redis:6379' }]) {
+      expect(() => loadEnv(input)).toThrow(EnvParseError);
+    }
+    expect(loadEnv({ REDIS_URL: ' rediss://redis:6379 ' }).redisUrl).toBe('rediss://redis:6379');
   });
 });

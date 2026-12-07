@@ -20,11 +20,10 @@ import type {
 vi.mock('@/shared/storage', () => ({
   getSettings: vi.fn(),
   getProviders: vi.fn(),
-  setSettings: vi.fn(),
+  applyConfigMutation: vi.fn(),
 }));
 
-// 导入 mock 后的 storage
-const { getSettings, getProviders, setSettings } = await import('@/shared/storage');
+const { getSettings, getProviders, applyConfigMutation } = await import('@/shared/storage');
 
 describe('translateWithAdapter — 默认源与路由', () => {
   beforeEach(() => {
@@ -300,23 +299,9 @@ describe('setActiveSource', () => {
     vi.restoreAllMocks();
   });
 
-  it('切换到 builtin:google → 写入 settings.activeProviderId', async () => {
-    vi.mocked(getSettings).mockResolvedValue({ activeProviderId: 'builtin:microsoft', defaultTargetLang: '中文' });
-
-    await setActiveSource('builtin:google');
-    expect(setSettings).toHaveBeenCalledWith({
-      activeProviderId: 'builtin:google',
-      defaultTargetLang: '中文',
-    });
-  });
-
-  it('切换到用户源 → 写入 settings.activeProviderId', async () => {
-    vi.mocked(getSettings).mockResolvedValue({ activeProviderId: null, defaultTargetLang: '' });
-
-    await setActiveSource('user-llm');
-    expect(setSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ activeProviderId: 'user-llm' }),
-    );
+  it.each(['builtin:google', 'user-llm'])('通过配置写入入口切换到 %s', async (id) => {
+    await setActiveSource(id);
+    expect(applyConfigMutation).toHaveBeenCalledWith({ kind: 'activate', id });
   });
 });
 
@@ -551,6 +536,7 @@ type PortMessageListener = (message: unknown) => void;
 
 interface TestPort {
   name: string;
+  sender: { tab: { id: number } };
   onMessage: { addListener: (listener: PortMessageListener) => void };
   onDisconnect: { addListener: (listener: () => void) => void };
   postMessage: ReturnType<typeof vi.fn>;
@@ -571,6 +557,7 @@ function createPort(name: string, postMessage = vi.fn()): TestPortHarness {
   const disconnectListeners: Array<() => void> = [];
   const port: TestPort = {
     name,
+    sender: { tab: { id: 7 } },
     onMessage: { addListener: (listener) => messageListeners.push(listener) },
     onDisconnect: { addListener: (listener) => disconnectListeners.push(listener) },
     postMessage,
@@ -597,6 +584,11 @@ function createBatchPort(postMessage = vi.fn()): TestPortHarness {
 describe('background batch stream port', () => {
   beforeAll(async () => {
     vi.stubGlobal('browser', {
+      storage: { session: {
+        get: async () => ({ 'fullpage-session:7': {
+          handle: { sessionId: 'pinned', targetLang: 'zh-CN' }, target: { config: null, settings: {} },
+        } }),
+      } },
       contextMenus: {
         onClicked: { addListener: vi.fn() },
         create: vi.fn(),
@@ -610,7 +602,7 @@ describe('background batch stream port', () => {
           },
         },
       },
-      tabs: { sendMessage: vi.fn() },
+      tabs: { sendMessage: vi.fn(), onRemoved: { addListener: vi.fn() } },
     });
     vi.stubGlobal('defineBackground', (setup: () => void) => {
       setup();
@@ -649,6 +641,7 @@ describe('background batch stream port', () => {
     const request: BatchStreamPortMessage = {
       type: 'request',
       requestId: 'request-7',
+      sessionId: 'pinned',
       targetLang: batchRequest.targetLang,
       chunks: batchRequest.chunks,
     };
@@ -660,7 +653,7 @@ describe('background batch stream port', () => {
     harness.send(request);
     harness.send(request);
 
-    expect(translateBatchSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(translateBatchSpy).toHaveBeenCalledTimes(1));
     expect(harness.port.postMessage).toHaveBeenCalledWith({
       type: 'chunk',
       requestId: 'request-7',
@@ -776,11 +769,12 @@ describe('background batch stream port', () => {
     harness.send({
       type: 'request',
       requestId: 'valid-request',
+      sessionId: 'pinned',
       targetLang: batchRequest.targetLang,
       chunks: batchRequest.chunks,
     });
 
-    expect(translateBatchSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(translateBatchSpy).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => {
       expect(harness.port.postMessage).toHaveBeenCalledWith({
         type: 'done',
@@ -813,6 +807,7 @@ describe('background batch stream port', () => {
     harness.send({
       type: 'request',
       requestId: 'early-disconnect',
+      sessionId: 'pinned',
       targetLang: batchRequest.targetLang,
       chunks: batchRequest.chunks,
     });
@@ -863,6 +858,7 @@ describe('background batch stream port', () => {
     harness.send({
       type: 'request',
       requestId: 'post-failure',
+      sessionId: 'pinned',
       targetLang: batchRequest.targetLang,
       chunks: batchRequest.chunks,
     });

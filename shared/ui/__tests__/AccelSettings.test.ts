@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AccelSettings from '@/shared/ui/AccelSettings.vue';
 import { OFFICIAL_ACCEL_ENDPOINT } from '@/shared/accel';
+import type { ConfigMutation } from '@/shared/storage';
 import type { Settings } from '@/shared/types';
 
 const getSettings = vi.fn();
@@ -13,7 +14,12 @@ const setConfirmedAccelUrl = vi.fn();
 
 vi.mock('@/shared/storage', () => ({
   getSettings: (...a: unknown[]) => getSettings(...a),
-  setSettings: (...a: unknown[]) => setSettings(...a),
+  mutateConfig: async (change: ConfigMutation) => {
+    if (change.kind === 'accel-endpoint') {
+      if (change.confirmed) setConfirmedAccelUrl(change.endpoint);
+      setSettings({ accelEndpoint: change.endpoint });
+    } else if (change.kind === 'accel-scope') setSettings({ accelScope: change.scope });
+  },
   getConfirmedAccelUrl: (...a: unknown[]) => getConfirmedAccelUrl(...a),
   setConfirmedAccelUrl: (...a: unknown[]) => setConfirmedAccelUrl(...a),
 }));
@@ -21,6 +27,7 @@ vi.mock('@/shared/storage', () => ({
 const baseSettings = (over: Partial<Settings> = {}): Settings => ({
   activeProviderId: null,
   defaultTargetLang: 'zh-CN',
+  uiLanguage: 'zh-CN',
   ...over,
 });
 
@@ -51,6 +58,30 @@ describe('默认状态', () => {
     const w = mount(AccelSettings);
     await flushPromises();
     expect(w.find('[data-testid="accel-custom"]').exists()).toBe(true);
+  });
+});
+
+describe('界面语言', () => {
+  it('localizes the help link and completed connection result from the current locale', async () => {
+    const settings = baseSettings({ accelEndpoint: OFFICIAL_ACCEL_ENDPOINT });
+    getSettings.mockResolvedValue(settings);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ redis: 'ok', version: '1.2.3' }))));
+    const wrapper = mount(AccelSettings);
+    try {
+      await flushPromises();
+      await wrapper.get('[data-testid="accel-test"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.get('[data-testid="accel-test-msg"]').text()).toBe('连接正常（服务版本 v1.2.3，缓存就绪）');
+      settings.uiLanguage = 'en';
+      window.dispatchEvent(new Event('languagechange'));
+      await flushPromises();
+      const link = wrapper.get('a[aria-label="Self-hosting guide (opens in a new tab)"]');
+      expect(link.attributes('href')).toContain('/relay/#quickstart');
+      expect(wrapper.get('[data-testid="accel-test-msg"]').text()).toBe('Connected (server v1.2.3, cache ready)');
+    } finally {
+      wrapper.unmount();
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -143,7 +174,7 @@ describe('第三方 URL 的知情确认', () => {
     await flushPromises();
     await w.find('[data-testid="accel-custom-url"]').setValue('not-a-url');
     await flushPromises();
-    expect(w.text()).toContain('请输入 http(s) 开头的完整地址');
+    expect(w.text()).toContain('请使用 HTTPS 地址');
     expect(lastSettingsCall().accelEndpoint).toBeNull();
   });
 });
@@ -185,7 +216,7 @@ describe('加速范围', () => {
     await flushPromises();
     await w.find('[data-testid="accel-official"]').setValue(true);
     await flushPromises();
-    expect(lastSettingsCall().accelScope).toBe('builtin');
+    expect(lastSettingsCall()).not.toHaveProperty('accelScope');
   });
 
   it('选「所有翻译源」→ scope=all', async () => {

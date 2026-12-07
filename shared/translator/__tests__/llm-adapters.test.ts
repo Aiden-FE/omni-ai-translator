@@ -123,6 +123,20 @@ describe('Anthropic adapter', () => {
     });
   });
 
+  it.each([
+    ['explicit error', 'event: error\ndata: {"error":{"type":"overloaded_error","message":"busy"}}\n\n'],
+    ['EOF', ''],
+    ['token limit', 'event: message_delta\ndata: {"delta":{"stop_reason":"max_tokens"}}\n\nevent: message_stop\ndata: {}\n\n'],
+  ])('reports %s after receiving partial text', async (_scenario, tail) => {
+    const response = new Response(
+      'event: content_block_delta\ndata: {"delta":{"text":"prefix"}}\n\n' + tail,
+    );
+    const chunks: string[] = [];
+    const result = await adapter.readStream(response.body!.getReader(), (text) => chunks.push(text), makeProvider());
+    expect(chunks).toEqual(['prefix']);
+    expect(result.failure).toBeTruthy();
+  });
+
   it('parseScalarResponse extracts content[0].text', () => {
     expect(adapter.parseScalarResponse({ content: [{ type: 'text', text: '  hi  ' }] }))
       .toBe('hi');

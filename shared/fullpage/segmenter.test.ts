@@ -259,12 +259,12 @@ describe('collectSegments', () => {
     expect(segments[0].originalText).toBe('fragment para');
   });
 
-  it('重复文本的不同元素 -> 各自独立段（id 基于 DOM 路径唯一）', () => {
+  it('重复文本的不同元素 -> 各自独立段（id 基于收集编号唯一）', () => {
     document.body.innerHTML = '<ul><li>item</li><li>item</li><li>item</li></ul>';
     const segments = collectSegments(document.body);
     expect(segments).toHaveLength(3);
     expect(segments.every((s) => s.originalText === 'item')).toBe(true);
-    // 三个段的 id 互不相同（基于 DOM 路径，非文本）
+    // 三个段的 id 互不相同（基于收集编号，非文本）
     const ids = segments.map((s) => s.id);
     expect(new Set(ids).size).toBe(3);
   });
@@ -309,5 +309,31 @@ describe('collectSemanticSegments', () => {
       { tag: 'P', text: 'Hello  world' },
       { tag: 'STRONG', text: 'secure AI' },
     ]);
+  });
+});
+
+
+describe('editable content and wide pages', () => {
+  it.each([collectSegments, collectSemanticSegments])('skips entire editable subtrees during initial and incremental scans', (collect) => {
+    document.body.innerHTML = `<article><p>Public <span contenteditable>draft</span> text</p>
+      <div contenteditable="plaintext-only"><p id="nested">Unsent draft</p></div>
+      <div role="textbox"><p>Unsent message</p></div></article>`;
+    const segments = collect(document.body, { skipVisibilityCheck: true });
+    expect(segments.flatMap((s) => s.textNodes.map((n) => n.data)).join('')).toBe('Public  text');
+    const added = document.createElement('span');
+    added.textContent = 'New draft';
+    document.querySelector('#nested')!.appendChild(added);
+    expect(collect(added, { skipVisibilityCheck: true })).toEqual([]);
+  });
+
+  it('does not rescan previous siblings to compute per-paragraph ids', () => {
+    const root = document.createElement('main');
+    root.innerHTML = '<p>Wide page text</p>'.repeat(1000);
+    const children = root.childNodes;
+    let reads = 0;
+    Object.defineProperty(root, 'childNodes', { get: () => { reads++; return children; } });
+    const rows = collectSegments(root, { skipVisibilityCheck: true });
+    expect(new Set(rows.map((row) => row.id)).size).toBe(1000);
+    expect(reads).toBeLessThan(10);
   });
 });

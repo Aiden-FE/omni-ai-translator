@@ -1,6 +1,6 @@
 # ADR-0004: 加速覆盖全部三条翻译路径，命中不模拟流式
 
-- **Status**: Accepted
+- **Status**: 部分已由 [ADR-0005](0005-trusted-cache-publication.md) 更新。官方节点仅处理公开目录中的全文翻译条目。
 - **Date**: 2026-10-07
 - **Scope**: `entrypoints/background.ts` + `shared/translator/*` + `shared/fullpage/*`
 

@@ -7,14 +7,10 @@
 // shadow 边界天然隔离宿主脚本监听，按钮事件无需 stopPropagation。
 
 import toolbarCss from '@/assets/fullpage-toolbar.css?inline';
+import type { UiLocale } from '../i18n/locale';
+import { overlayCopy } from '../i18n/overlays';
 import type { DisplayMode } from '../types';
 import type { TranslationProgress } from './types';
-
-/** 切换按钮文案随当前模式翻转：当前为 replace 时提示「切换为双语对照」，反之亦然 */
-const SWITCH_LABELS: Record<DisplayMode, string> = {
-  replace: '切换为双语对照',
-  bilingual: '切换为替换',
-};
 
 /** 工具栏回调 - 工具栏只发事件，不直接操作翻译状态 */
 export interface ToolbarCallbacks {
@@ -34,6 +30,7 @@ export interface ToolbarCallbacks {
 export interface ToolbarApi {
   /** 设置当前显示模式，翻转切换按钮文案 + title + aria-label */
   setMode(mode: DisplayMode): void;
+  setLocale(locale: UiLocale): void;
   /** 设置全文翻译进度与状态文案 */
   setProgress(progress: TranslationProgress): void;
   /** 设置失败段落数：n>0 显示重试按钮并带计数徽标，n=0 隐藏 */
@@ -64,7 +61,11 @@ export interface ToolbarApi {
  * @param callbacks - 事件回调，工具栏只发事件不直接操作翻译状态
  * @returns ToolbarApi
  */
-export function createToolbar(callbacks: ToolbarCallbacks): ToolbarApi {
+export function createToolbar(callbacks: ToolbarCallbacks, initialLocale: UiLocale = 'zh-CN'): ToolbarApi {
+  let locale = initialLocale;
+  let mode: DisplayMode = 'replace';
+  let lastProgress: TranslationProgress | undefined;
+  let failureCount = 0;
   // ---- 宿主元素 ----
   const host = document.createElement('div');
   host.setAttribute('data-llm-translator', '');
@@ -98,30 +99,21 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarApi {
   const switchBtn = document.createElement('button');
   switchBtn.type = 'button';
   switchBtn.className = 'llm-translator-toolbar-btn llm-translator-toolbar-switch';
-  switchBtn.textContent = SWITCH_LABELS.replace;
-  switchBtn.title = SWITCH_LABELS.replace;
-  switchBtn.setAttribute('aria-label', SWITCH_LABELS.replace);
   switchBtn.addEventListener('click', () => callbacks.onSwitchMode());
 
   // ---- 恢复原文按钮 ----
   const restoreBtn = document.createElement('button');
   restoreBtn.type = 'button';
   restoreBtn.className = 'llm-translator-toolbar-btn';
-  restoreBtn.textContent = '恢复原文';
-  restoreBtn.title = '恢复原文';
-  restoreBtn.setAttribute('aria-label', '恢复原文');
   restoreBtn.addEventListener('click', () => callbacks.onRestore());
 
   // ---- 重试失败段落按钮（默认隐藏）----
   const retryBtn = document.createElement('button');
   retryBtn.type = 'button';
   retryBtn.className = 'llm-translator-toolbar-btn llm-translator-toolbar-retry';
-  retryBtn.title = '重试失败段落';
-  retryBtn.setAttribute('aria-label', '重试失败段落');
   retryBtn.hidden = true;
   // 文案 span + 计数徽标 span（space-between 布局）
   const retryLabel = document.createElement('span');
-  retryLabel.textContent = '重试失败段落';
   const retryBadge = document.createElement('span');
   retryBadge.className = 'llm-translator-retry-badge';
   retryBadge.textContent = '0';
@@ -133,9 +125,6 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarApi {
   const collapseBtn = document.createElement('button');
   collapseBtn.type = 'button';
   collapseBtn.className = 'llm-translator-toolbar-btn';
-  collapseBtn.textContent = '收起';
-  collapseBtn.title = '收起工具栏';
-  collapseBtn.setAttribute('aria-label', '收起工具栏');
   // 收起属 UI 状态，toolbar 直接管理 + 发通知回调
   collapseBtn.addEventListener('click', () => {
     collapse();
@@ -153,9 +142,6 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarApi {
   const miniHandle = document.createElement('button');
   miniHandle.type = 'button';
   miniHandle.className = 'llm-translator-mini-handle';
-  miniHandle.textContent = '译';
-  miniHandle.title = '展开工具栏';
-  miniHandle.setAttribute('aria-label', '展开工具栏');
   // 展开属 UI 状态，toolbar 直接管理 + 发通知回调
   miniHandle.addEventListener('click', () => {
     expand();
@@ -170,44 +156,69 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarApi {
 
   // ---- ToolbarApi 实现 ----
 
-  function setMode(mode: DisplayMode): void {
-    const label = SWITCH_LABELS[mode];
-    switchBtn.textContent = label;
-    switchBtn.title = label;
-    switchBtn.setAttribute('aria-label', label);
+  function setButtonCopy(button: HTMLButtonElement, text: string, label = text): void {
+    button.textContent = text;
+    button.title = label;
+    button.setAttribute('aria-label', label);
   }
 
-  function setProgress({ completed, total, failed, active }: TranslationProgress): void {
-    progress.classList.toggle('is-active', active);
-    progressSpinner.hidden = !active;
+  function setMode(next: DisplayMode): void {
+    mode = next;
+    setButtonCopy(switchBtn, overlayCopy[locale].fullpage.switchMode[mode]);
+  }
 
+  function renderProgressCopy(): void {
+    const copy = overlayCopy[locale].fullpage;
+    if (host.hasAttribute('data-indeterminate')) {
+      progressText.textContent = copy.loading;
+      return;
+    }
+    if (!lastProgress) return;
+    const { completed, total, failed, active } = lastProgress;
     if (total === 0) {
-      progressText.textContent = '未发现可翻译文本';
+      progressText.textContent = copy.empty;
     } else if (active) {
-      progressText.textContent = `全文翻译 ${completed}/${total}`;
+      progressText.textContent = copy.progress(completed, total);
     } else if (failed > 0) {
-      progressText.textContent = `已完成 ${completed}/${total}，失败 ${failed}`;
+      progressText.textContent = copy.partial(completed, total, failed);
     } else {
-      progressText.textContent = `全文翻译完成 ${completed}/${total}`;
+      progressText.textContent = copy.complete(completed, total);
     }
   }
 
-  function setFailureCount(n: number): void {
-    if (n > 0) {
-      retryBtn.hidden = false;
-      retryBadge.textContent = String(n);
-      retryBtn.setAttribute('aria-label', `重试失败段落（${n} 个）`);
-    } else {
-      retryBtn.hidden = true;
-    }
+  function setProgress(next: TranslationProgress): void {
+    lastProgress = next;
+    progress.classList.toggle('is-active', next.active);
+    progressSpinner.hidden = !next.active;
+    renderProgressCopy();
+  }
+
+  function setFailureCount(count: number): void {
+    failureCount = count;
+    const copy = overlayCopy[locale].fullpage;
+    retryBtn.hidden = count <= 0;
+    retryBadge.textContent = String(count);
+    retryBtn.setAttribute('aria-label', count > 0 ? copy.retryCount(count) : copy.retry);
   }
 
   function setIndeterminate(on: boolean): void {
     host.toggleAttribute('data-indeterminate', on);
-    if (on) {
-      progressText.textContent = '全文翻译中…';
-    }
-    // 关闭时: 不重置文案, 留给下一次 setProgress 调用(M/N 已知)
+    if (on) renderProgressCopy();
+    // Let the next progress update render the newly known total.
+  }
+
+  function setLocale(next: UiLocale): void {
+    locale = next;
+    host.lang = locale;
+    const { fullpage, selection } = overlayCopy[locale];
+    setMode(mode);
+    setButtonCopy(restoreBtn, fullpage.restore);
+    setButtonCopy(collapseBtn, fullpage.collapse, fullpage.collapseLabel);
+    setButtonCopy(miniHandle, selection.shortLabel, fullpage.expandLabel);
+    retryLabel.textContent = fullpage.retry;
+    retryBtn.title = fullpage.retry;
+    setFailureCount(failureCount);
+    renderProgressCopy();
   }
 
   function collapse(): void {
@@ -224,8 +235,10 @@ export function createToolbar(callbacks: ToolbarCallbacks): ToolbarApi {
     host.remove();
   }
 
+  setLocale(initialLocale);
   return {
     setMode,
+    setLocale,
     setProgress,
     setFailureCount,
     setIndeterminate,

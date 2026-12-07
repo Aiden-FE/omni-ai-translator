@@ -52,6 +52,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('发送前核对接收方', () => {
+  it('接收方改变后既不查询缓存也不访问翻译源', async () => {
+    stubAccel({});
+    const fetchMock = vi.fn();
+    const onChunk = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await translateWithAdapterStream(
+      { text: 'hello', targetLang: 'zh-CN' }, onChunk, undefined, undefined, 'http://localhost:11434',
+    );
+
+    expect(result.error).toContain('接收方已变更');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(onChunk).not.toHaveBeenCalled();
+  });
+});
+
 describe('命中缓存', () => {
   it('流式路径：命中时推送单个 chunk 且不调翻译源', async () => {
     stubAccel({});
@@ -102,6 +119,31 @@ describe('命中缓存', () => {
 });
 
 describe('未命中 → 翻译后提交缓存', () => {
+  it('显示 Anthropic 流错误，但不缓存已显示的部分译文', async () => {
+    stubAccel({ activeProviderId: 'claude', accelScope: 'all' });
+    vi.mocked(getProviders).mockResolvedValue([{
+      id: 'claude', name: 'Claude', type: 'llm', responseStyle: 'anthropic',
+      baseUrl: 'https://anthropic.example/v1', model: 'test-model',
+    }]);
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/lookup')) return Response.json({ hits: [] });
+      if (url.endsWith('/commit')) return Response.json({ accepted: 1 });
+      return new Response(
+        'event: content_block_delta\ndata: {"delta":{"text":"半句"}}\n\n'
+        + 'event: error\ndata: {"error":{"message":"服务繁忙"}}\n\n',
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const chunks: string[] = [];
+    const result = await translateWithAdapterStream(
+      { text: 'hello', targetLang: 'zh-CN' }, (chunk) => chunks.push(chunk.deltaText),
+    );
+    expect(chunks).toEqual(['半句']);
+    expect(result.error).toBe('服务繁忙');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('/commit'))).toBe(false);
+  });
+
   it('lookup 未命中时照常翻译，成功后 fire-and-forget 提交', async () => {
     stubAccel({});
     const fetchMock = vi.fn(async (url: string) => {
