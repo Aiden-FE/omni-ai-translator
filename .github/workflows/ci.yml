@@ -122,6 +122,19 @@ jobs:
           cache-from: type=gha,scope=relay
           cache-to: type=gha,mode=max,scope=relay
 
+      - name: Verify minimal Relay runtime
+        run: |
+          docker run --rm --entrypoint sh omni-relay:ci -ec '
+            test "$(id -u):$(id -g)" = 1000:1000
+            node --version
+            ! command -v npm
+            ! command -v pnpm
+            test ! -e /app/pnpm-lock.yaml
+            for package in vue dompurify postcss; do
+              test -z "$(find /app/node_modules -path "*/node_modules/$package/package.json" -print -quit)"
+            done
+          '
+
       # 镜像构建成功即证明 Dockerfile 可用；进一步起 compose 冒烟验证 healthz
       - name: smoke test compose stack
         env:

@@ -9,8 +9,10 @@
 #   NPM_CONFIG_REGISTRY=https://registry.npmmirror.com
 # HTTP_PROXY / HTTPS_PROXY / NO_PROXY 是 Docker 的内置 build arg，不会写进镜像层。
 
+ARG ALPINE_VERSION=3.25
+
 # --- 构建阶段 ---
-FROM node:22-alpine AS builder
+FROM node:22-alpine${ALPINE_VERSION} AS builder
 WORKDIR /app
 
 ARG NPM_CONFIG_REGISTRY
@@ -32,17 +34,18 @@ RUN pnpm install --frozen-lockfile --filter @omni/relay... --ignore-scripts
 
 RUN pnpm --filter @omni/relay build
 
-# pnpm deploy 生成自包含的生产依赖目录。
-# 不能直接把 services/relay/node_modules 拷走：那里是指向
-# ../../../node_modules/.pnpm/... 的相对符号链接，扁平拷贝后链接全部失效
-# （运行时报 ERR_MODULE_NOT_FOUND）。--legacy 因本仓库 workspace 未开
-# inject-workspace-packages 而必需；relay 不依赖任何 workspace 内包，故安全。
-# --ignore-scripts 同上：deploy 内部会跑一次 install，根包 postinstall 的
-# `wxt prepare` 会因镜像内没有 entrypoints/ 而失败。runtime 依赖无 postinstall。
-RUN pnpm --filter @omni/relay deploy --prod --legacy --ignore-scripts /relay-runtime
+# Derive a production dependency tree for the Relay importer. Legacy deploy
+# also stages the root workspace's production dependencies.
+RUN pnpm --config.inject-workspace-packages=true --filter @omni/relay \
+      deploy --prod --ignore-scripts /relay-runtime
 
 # --- 运行阶段 ---
-FROM node:22-alpine AS runner
+# Match Alpine versions so the Node binary uses the same system library ABI.
+FROM alpine:${ALPINE_VERSION} AS runner
+RUN apk add --no-cache ca-certificates libstdc++ \
+    && addgroup -S -g 1000 node \
+    && adduser -S -D -H -u 1000 -G node node
+COPY --from=builder /usr/local/bin/node /usr/local/bin/node
 WORKDIR /app
 ENV NODE_ENV=production
 
@@ -55,13 +58,11 @@ LABEL org.opencontainers.image.title="Omni AI Translator Relay" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.created="${BUILD_DATE}"
 
-# deploy 产物已把 node_modules 物化到 /relay-runtime/node_modules（含 .pnpm 实体），
-# 整个目录拷到 /app 即可自包含解析。
-COPY --from=builder /relay-runtime ./
+COPY --from=builder /relay-runtime/package.json ./package.json
+COPY --from=builder /relay-runtime/node_modules ./node_modules
 COPY --from=builder /app/services/relay/dist ./dist
 
-# The Node Alpine image reserves uid/gid 1000 for the node user. Application
-# artifacts remain root-owned so the runtime uid cannot rewrite its executable files.
+# Root-owned application files are read-only to the runtime user.
 USER 1000:1000
 
 EXPOSE 3000
